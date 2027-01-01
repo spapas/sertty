@@ -12,7 +12,7 @@ const DEFAULT_FONT: &str = "Cascadia Mono";
 const DEFAULT_FONT_SIZE: f32 = 14.0;
 const DEFAULT_LINE_HEIGHT: f32 = 1.2;
 const DEFAULT_PADDING: f32 = 10.0;
-const DEFAULT_SCROLLBACK: usize = 10_000;
+const DEFAULT_SCROLLBACK: usize = 2_000;
 const DEFAULT_WINDOW_W: u32 = 1000;
 const DEFAULT_WINDOW_H: u32 = 640;
 
@@ -25,7 +25,7 @@ font_size = 14.0
 line_height = 1.2
 padding = 10.0
 cursor_blink = true
-scrollback = 10000
+scrollback = 2000
 window_width = 1000
 window_height = 640
 # shell = "cmd.exe"          # default; use "pwsh.exe" or "powershell.exe" for PowerShell

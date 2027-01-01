@@ -10,7 +10,7 @@ Guidance for contributors and coding agents working on sertty.
 - `glyphon 0.12` + `cosmic-text 0.19` — shaping, glyph atlas, text rendering
 - `alacritty_terminal 0.26` — VT parser (`vte::ansi::Processor`) + grid/state (`Term`)
 - `portable-pty 0.9` — Windows ConPTY shell process
-- `arboard` — system clipboard
+- `arboard` (default-features off, text clipboard only) — system clipboard
 - `serde` + `toml` — config file
 
 ## Data flow
@@ -138,6 +138,9 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 
 ### Performance
 
+- Graphics backend order in `Renderer::new`: OpenGL first, then DX12 fallback (`SERTTY_BACKEND=gl|dx12` overrides for debugging). On Windows/Intel GL keeps private bytes near ~50 MB vs ~220–290 MB for Vulkan/DX12. wgpu is compiled with only `gles`, `dx12`, `wgsl`, `std`, `parking_lot`; `MemoryHints::MemoryUsage` is set on the device.
+- Release profile in `Cargo.toml`: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"` (~6 MB exe).
+- Default scrollback is 2000 rows per pane (10_000 rows costs tens of MB per pane); configurable via `scrollback`.
 - PTY output chunks are accumulated per pane in `App::pending_output` (`UserEvent::PtyOutput` only appends bytes); `about_to_wait` feeds each pane once per event-loop wakeup and requests a single redraw (or refreshes search matches once).
 - Scene building avoids per-cell `String` allocation: ASCII runs append directly into the active `TextRun`, only non-ASCII cells allocate isolated strings.
 - Chrome labels (tab titles, close/plus marks, search label/status) are cached in `Renderer.chrome_labels/chrome_buffers/chrome_positions`; buffers are re-shaped only when label text/style/font changes, positions update every frame.
@@ -159,7 +162,7 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 ### Config
 
 - `%APPDATA%\sertty\config.toml`; missing file writes template (including a full `[keys]` section with default shortcuts). Parse errors log to stderr and fall back to defaults. Configs without `[keys]` use built-in defaults; missing actions fall back to defaults. Older configs that still set `next_theme = "Ctrl+Shift+F"` conflict with the `find` default; users should update to `Ctrl+Shift+Y`.
-- Defaults: github-dark, Cascadia Mono, 14.0, 1.2, padding 10.0, blink on, scrollback 10_000, 1000×640.
+- Defaults: github-dark, Cascadia Mono, 14.0, 1.2, padding 10.0, blink on, scrollback 2000, 1000×640.
 - `App` stores resolved `font_family` via `Renderer::resolve_family` (requested → Cascadia Mono → Cascadia Code → Consolas → Courier New).
 
 ### Cursor blink / timers

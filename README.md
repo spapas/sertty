@@ -4,11 +4,12 @@ A Windows terminal emulator in Rust. GPU rendered (wgpu + glyphon), VT emulation
 
 ![sertty screenshot](docs/screenshot.png)
 
-Current version: **0.6.0** — see [CHANGELOG.md](CHANGELOG.md).
+Current version: **0.7.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
 - Native Windows window (winit), GPU text rendering with font fallback (CJK, emoji, box drawing)
+- Low-footprint renderer: OpenGL backend preferred on Windows (~100 MB working set vs ~300 MB DX12/Vulkan, automatic DX12 fallback), LTO/stripped ~6 MB exe
 - Tabs and split panes (binary split tree), one shell per pane, tab strip with titles, close buttons and new-tab button
 - Resizable panes: drag split dividers with the mouse or use `Alt+Shift+Arrows`
 - Scrollback search: `Ctrl+Shift+F`, case-insensitive substring across scrollback, highlighted matches, next/previous navigation
@@ -54,7 +55,7 @@ font_size = 14.0
 line_height = 1.2
 padding = 10.0
 cursor_blink = true
-scrollback = 10000
+scrollback = 2000          # rows per pane (higher = more RAM); raise for longer history
 window_width = 1000
 window_height = 640
 # shell = "pwsh.exe"         # default when unset: cmd.exe

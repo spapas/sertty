@@ -13,13 +13,13 @@ use glyphon::{
     SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight,
 };
 use wgpu::{
-    BindGroup, BindGroupLayout, BlendState, BufferDescriptor, BufferUsages, ColorTargetState,
-    ColorWrites, CommandEncoderDescriptor, CompositeAlphaMode, DeviceDescriptor, FragmentState,
-    Instance, InstanceDescriptor, LoadOp, MultisampleState, Operations, PipelineLayoutDescriptor,
-    PresentMode, PrimitiveState, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
-    RenderPipelineDescriptor, RequestAdapterOptions, ShaderModuleDescriptor, ShaderSource, StoreOp,
-    Surface, SurfaceConfiguration, TextureFormat, TextureViewDescriptor, VertexBufferLayout,
-    VertexState, VertexStepMode,
+    Backends, BindGroup, BindGroupLayout, BlendState, BufferDescriptor, BufferUsages,
+    ColorTargetState, ColorWrites, CommandEncoderDescriptor, CompositeAlphaMode, DeviceDescriptor,
+    FragmentState, Instance, InstanceDescriptor, LoadOp, MemoryHints, MultisampleState, Operations,
+    PipelineLayoutDescriptor, PresentMode, PrimitiveState, RenderPassColorAttachment,
+    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, RequestAdapterOptions,
+    ShaderModuleDescriptor, ShaderSource, StoreOp, Surface, SurfaceConfiguration, TextureFormat,
+    TextureViewDescriptor, VertexBufferLayout, VertexState, VertexStepMode,
 };
 use winit::dpi::PhysicalSize;
 use winit::event_loop::OwnedDisplayHandle;
@@ -240,13 +240,38 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(window: Arc<Window>, display: OwnedDisplayHandle) -> Result<Self> {
+        // Prefer OpenGL: on Windows the GL driver footprint is far smaller than
+        // DX12/Vulkan (roughly 40 MB vs 250 MB private bytes on Intel GPUs).
+        let order: Vec<Backends> = match std::env::var("SERTTY_BACKEND").ok().as_deref() {
+            Some("gl") => vec![Backends::GL],
+            Some("dx12") => vec![Backends::DX12],
+            _ => vec![Backends::GL, Backends::DX12],
+        };
+        let mut errors = Vec::new();
+        for backends in order {
+            match Self::with_backends(window.clone(), display.clone(), backends) {
+                Ok(renderer) => return Ok(renderer),
+                Err(err) => errors.push(format!("{backends:?}: {err:#}")),
+            }
+        }
+        Err(anyhow!(
+            "no usable graphics backend ({})",
+            errors.join("; ")
+        ))
+    }
+
+    fn with_backends(
+        window: Arc<Window>,
+        display: OwnedDisplayHandle,
+        backends: Backends,
+    ) -> Result<Self> {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
 
-        let instance = Instance::new(InstanceDescriptor::new_with_display_handle(Box::new(
-            display,
-        )));
+        let mut descriptor = InstanceDescriptor::new_with_display_handle(Box::new(display));
+        descriptor.backends = backends;
+        let instance = Instance::new(descriptor);
         let surface = instance
             .create_surface(window.clone())
             .context("create surface")?;
@@ -255,9 +280,12 @@ impl Renderer {
             ..Default::default()
         }))
         .map_err(|err| anyhow!("no graphics adapter: {err}"))?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))
-                .map_err(|err| anyhow!("request device: {err}"))?;
+        let device_descriptor = DeviceDescriptor {
+            memory_hints: MemoryHints::MemoryUsage,
+            ..Default::default()
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor))
+            .map_err(|err| anyhow!("request device: {err}"))?;
 
         let mut surface_config = surface
             .get_default_config(&adapter, width, height)

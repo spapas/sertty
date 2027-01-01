@@ -5,6 +5,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-01
+
+### Changed
+
+- Prefer the OpenGL backend on Windows with automatic DX12 fallback (`SERTTY_BACKEND=gl|dx12` override). Working set dropped from ~305 MB to ~102 MB and private bytes from ~265 MB to ~49 MB on Intel UHD 770.
+- Compile wgpu only with `gles`, `dx12`, `wgsl`, `std`, `parking_lot`; drop unused Vulkan/Metal/WebGPU backends.
+- Device uses `MemoryHints::MemoryUsage`.
+- Disable arboard `image-data` feature (text clipboard only, no image crate).
+- Release profile: fat LTO, single codegen unit, `panic = "abort"`, symbol stripping; exe dropped from ~9.7 MB to ~6.0 MB.
+- Default scrollback lowered from 10000 to 2000 rows per pane for lower RAM usage (still configurable).
+
 ## [0.6.0] - 2027-01-01
 
 ### Changed
@@ -84,7 +95,8 @@ First public release.
 - Config file at `%APPDATA%\sertty\config.toml` with auto-generated template and fallback defaults.
 - Unit tests for key encoding, mouse reports, paste normalization, indexed colors, and OSC color queries.
 
-[Unreleased]: https://github.com/spapas/sertty/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/spapas/sertty/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/spapas/sertty/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/spapas/sertty/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/spapas/sertty/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/spapas/sertty/compare/v0.3.0...v0.4.0
