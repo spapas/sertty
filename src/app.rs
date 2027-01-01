@@ -13,11 +13,12 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::ModifiersState;
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::config::{Config, Palette, THEMES, palette, theme_index};
 use crate::input::{self, KeyModes, mouse_modifier_bits};
+use crate::keybindings::{Action, Bindings};
 use crate::layout::{
     ChromeLayout, DIVIDER_WIDTH, Direction, Divider, PaneId, PaneNode, PaneRect, Rect, SplitAxis,
     TAB_BAR_HEIGHT, TAB_FONT_SCALE, layout_tree, neighbor, split_rect,
@@ -66,6 +67,12 @@ impl Default for HoverKind {
     }
 }
 
+enum ActionOutcome {
+    Consumed,
+    Ignored,
+    Exit,
+}
+
 struct DividerDrag {
     divider: Divider,
 }
@@ -96,6 +103,7 @@ struct CellHit {
 
 pub struct App {
     config: Config,
+    bindings: Bindings,
     shell: Vec<String>,
     theme_idx: usize,
     proxy: EventLoopProxy<UserEvent>,
@@ -125,8 +133,10 @@ impl App {
         let theme_idx = theme_index(&config.theme);
         let font_size = config.font_size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
         let font_family = config.font_family.clone();
+        let bindings = Bindings::from_config(&config.keys);
         Self {
             config,
+            bindings,
             shell,
             theme_idx,
             proxy,
@@ -738,119 +748,12 @@ impl App {
 
     fn handle_key(&mut self, event: &KeyEvent) -> bool {
         let mods = self.modifiers;
-        let ctrl = mods.control_key();
-        let shift = mods.shift_key();
-        let alt = mods.alt_key();
-
-        if ctrl && matches!(&event.logical_key, Key::Named(NamedKey::Tab)) {
-            self.cycle_tab(if shift { -1 } else { 1 });
-            return false;
-        }
-
-        if ctrl && shift {
-            if let Key::Character(chars) = &event.logical_key {
-                let handled = match chars.to_ascii_lowercase().as_str() {
-                    "c" => {
-                        self.copy_selection();
-                        true
-                    }
-                    "v" => {
-                        self.paste_clipboard();
-                        true
-                    }
-                    "f" => {
-                        self.cycle_theme();
-                        true
-                    }
-                    "t" => {
-                        self.new_tab();
-                        true
-                    }
-                    "w" => return self.close_active_pane(),
-                    "d" => {
-                        self.split_active(SplitAxis::LeftRight);
-                        true
-                    }
-                    "e" => {
-                        self.split_active(SplitAxis::TopBottom);
-                        true
-                    }
-                    "=" | "+" => {
-                        self.zoom(1.0);
-                        true
-                    }
-                    "-" | "_" => {
-                        self.zoom(-1.0);
-                        true
-                    }
-                    "0" | ")" => {
-                        self.zoom(0.0);
-                        true
-                    }
-                    _ => false,
-                };
-                if handled {
-                    return false;
-                }
+        if let Some(action) = self.bindings.action_for(event, mods) {
+            match self.run_action(action) {
+                ActionOutcome::Exit => return true,
+                ActionOutcome::Consumed => return false,
+                ActionOutcome::Ignored => {}
             }
-        }
-
-        if alt && !ctrl && !shift {
-            let direction = match &event.logical_key {
-                Key::Named(NamedKey::ArrowLeft) => Some(Direction::Left),
-                Key::Named(NamedKey::ArrowRight) => Some(Direction::Right),
-                Key::Named(NamedKey::ArrowUp) => Some(Direction::Up),
-                Key::Named(NamedKey::ArrowDown) => Some(Direction::Down),
-                _ => None,
-            };
-            if let Some(dir) = direction {
-                let split = self
-                    .tabs
-                    .get(self.active_tab)
-                    .is_some_and(|tab| tab.root.leaves().len() > 1);
-                if split {
-                    self.focus_direction(dir);
-                    return false;
-                }
-            }
-        }
-
-        if alt && shift && !ctrl {
-            let direction = match &event.logical_key {
-                Key::Named(NamedKey::ArrowLeft) => Some(Direction::Left),
-                Key::Named(NamedKey::ArrowRight) => Some(Direction::Right),
-                Key::Named(NamedKey::ArrowUp) => Some(Direction::Up),
-                Key::Named(NamedKey::ArrowDown) => Some(Direction::Down),
-                _ => None,
-            };
-            if let Some(dir) = direction {
-                self.resize_active_pane(dir);
-                return false;
-            }
-        }
-
-        match &event.logical_key {
-            Key::Named(NamedKey::F11) => {
-                self.toggle_fullscreen();
-                return false;
-            }
-            Key::Named(NamedKey::Insert) if shift => {
-                self.paste_clipboard();
-                return false;
-            }
-            Key::Named(NamedKey::Insert) if ctrl => {
-                self.copy_selection();
-                return false;
-            }
-            Key::Named(NamedKey::PageUp) if shift => {
-                self.scroll_active(Scroll::PageUp);
-                return false;
-            }
-            Key::Named(NamedKey::PageDown) if shift => {
-                self.scroll_active(Scroll::PageDown);
-                return false;
-            }
-            _ => {}
         }
 
         let Some(pane_id) = self.active_pane_id() else {
@@ -878,6 +781,108 @@ impl App {
         self.write_pty(pane_id, &bytes);
         self.request_redraw();
         false
+    }
+
+    fn focus_action(&mut self, dir: Direction) -> ActionOutcome {
+        let split = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.root.leaves().len() > 1);
+        if !split {
+            // Single pane: let the key reach the shell (e.g. Alt+Left word move).
+            return ActionOutcome::Ignored;
+        }
+        self.focus_direction(dir);
+        ActionOutcome::Consumed
+    }
+
+    fn run_action(&mut self, action: Action) -> ActionOutcome {
+        match action {
+            Action::NewTab => {
+                self.new_tab();
+                ActionOutcome::Consumed
+            }
+            Action::ClosePane => {
+                if self.close_active_pane() {
+                    ActionOutcome::Exit
+                } else {
+                    ActionOutcome::Consumed
+                }
+            }
+            Action::SplitRight => {
+                self.split_active(SplitAxis::LeftRight);
+                ActionOutcome::Consumed
+            }
+            Action::SplitDown => {
+                self.split_active(SplitAxis::TopBottom);
+                ActionOutcome::Consumed
+            }
+            Action::NextTab => {
+                self.cycle_tab(1);
+                ActionOutcome::Consumed
+            }
+            Action::PrevTab => {
+                self.cycle_tab(-1);
+                ActionOutcome::Consumed
+            }
+            Action::FocusLeft => self.focus_action(Direction::Left),
+            Action::FocusRight => self.focus_action(Direction::Right),
+            Action::FocusUp => self.focus_action(Direction::Up),
+            Action::FocusDown => self.focus_action(Direction::Down),
+            Action::ResizeLeft => {
+                self.resize_active_pane(Direction::Left);
+                ActionOutcome::Consumed
+            }
+            Action::ResizeRight => {
+                self.resize_active_pane(Direction::Right);
+                ActionOutcome::Consumed
+            }
+            Action::ResizeUp => {
+                self.resize_active_pane(Direction::Up);
+                ActionOutcome::Consumed
+            }
+            Action::ResizeDown => {
+                self.resize_active_pane(Direction::Down);
+                ActionOutcome::Consumed
+            }
+            Action::Copy => {
+                self.copy_selection();
+                ActionOutcome::Consumed
+            }
+            Action::Paste => {
+                self.paste_clipboard();
+                ActionOutcome::Consumed
+            }
+            Action::NextTheme => {
+                self.cycle_theme();
+                ActionOutcome::Consumed
+            }
+            Action::ZoomIn => {
+                self.zoom(1.0);
+                ActionOutcome::Consumed
+            }
+            Action::ZoomOut => {
+                self.zoom(-1.0);
+                ActionOutcome::Consumed
+            }
+            Action::ZoomReset => {
+                self.zoom(0.0);
+                ActionOutcome::Consumed
+            }
+            Action::ScrollPageUp => {
+                self.scroll_active(Scroll::PageUp);
+                ActionOutcome::Consumed
+            }
+            Action::ScrollPageDown => {
+                self.scroll_active(Scroll::PageDown);
+                ActionOutcome::Consumed
+            }
+            Action::Fullscreen => {
+                self.toggle_fullscreen();
+                ActionOutcome::Consumed
+            }
+            Action::CloseWindow => ActionOutcome::Exit,
+        }
     }
 
     fn handle_mouse_press(&mut self, button: MouseButton) -> bool {
@@ -1428,13 +1433,6 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
-                    return;
-                }
-                // Alt+F4 closes even though every key would otherwise go to the shell.
-                if self.modifiers.alt_key()
-                    && matches!(&event.logical_key, Key::Named(NamedKey::F4))
-                {
-                    event_loop.exit();
                     return;
                 }
                 if self.handle_key(&event) {

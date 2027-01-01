@@ -51,6 +51,7 @@ Single UI thread owns `App`, `Renderer`, all `Pane`s and `Tab`s. Each pane has i
 | `pty.rs` | `UserEvent` enum (`PtyOutput(PaneId, bytes)`, `PtyClosed(PaneId)`, `Term(PaneId, Event)`), `Pty` (spawn/resize/write/kill), `shell_command` resolution, `working_dir`, reader thread. Knows nothing about rendering. |
 | `terminal.rs` | `EventProxy { proxy, pane_id }` (`EventListener` → `UserEvent::Term(pane_id, event)`), `Terminal` wrapper (`Term<EventProxy>` + `Processor`), `resolve_color`, `resolve_named`, `resolve_osc_color`. Owns color resolution rules. |
 | `input.rs` | Pure functions: `encode_key(KeyEvent, ModifiersState, KeyModes)`, `mouse_report`, `mouse_modifier_bits`, `paste_bytes`. Unit tested. |
+| `keybindings.rs` | Configurable shortcuts: `Action` enum + `ACTIONS` table (name, default combos), `Combo` parser (`parse_combo`, `normalize_char`), `Bindings::from_config` overrides, `Combo::matches`/`matches_key`. Unit tested. |
 | `renderer.rs` | `Renderer` (wgpu device/surface/pipeline + glyphon atlas/renderer), `measure`, `resolve_family`, `render(&ChromeFrame, &[PaneFrame])`, per-pane scene building (`build_scene`), `PaneCache` per `PaneId` of row/segment buffers, chrome quads/labels, quad shader. Reads `&Term` only. |
 | `app.rs` | `App` state machine: window lifecycle, tabs (`Vec<Tab>`) + panes (`HashMap<PaneId, Pane>`), relayout of all tabs, tab strip clicks, shortcuts, selection, mouse, wheel, clipboard, terminal event routing by `PaneId`, cursor blink timer. Calls into the modules above; no raw wgpu calls. |
 
@@ -115,7 +116,10 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 ### Input encoding
 
 - `encode_key`: named keys first (arrows/home/end tie to `APP_CURSOR` mode, tilde keys, F1–F12, Enter honors `LINE_FEED_NEW_LINE`, Ctrl+Backspace=0x08), then Ctrl+char → C0 byte, Alt as ESC prefix (AltGr = ctrl+alt is passed through as text), else `KeyEvent.text` (layout/dead-key aware).
-- App shortcuts are handled in `App::handle_key` before `encode_key`: Ctrl+Shift+T (new tab), Ctrl+Shift+W (close pane/tab), Ctrl+Shift+D/E (split right/down), Ctrl+Tab / Ctrl+Shift+Tab (switch tab), Alt+Arrows (focus pane when split), Alt+Shift+Arrows (resize active pane), Ctrl+Shift+C/V (copy/paste), Ctrl+Shift+F (theme), Ctrl+Shift+=/-/0 (zoom), Shift+Insert, Ctrl+Insert, Alt+F4 (in `window_event`), F11, Shift+PageUp/PageDown. `handle_key` returns `true` when the app should exit (last pane closed).
+- Shortcuts are configurable via `Config.keys` (`[keys]` table, action name → combo spec string). `App::new` builds `Bindings::from_config`; `App::handle_key` first asks `bindings.action_for(event, mods)` and dispatches `run_action(action)` → `ActionOutcome::{Consumed, Ignored, Exit}`, else falls through to `encode_key`. `handle_key` returns `true` only on exit (last pane closed / `close_window`).
+- Defaults live in `keybindings::ACTIONS` and mirror the config template. Overrides replace defaults; empty string disables an action; comma-separated combos allowed; invalid specs log and fall back to default; unknown action names warn.
+- Combo parsing: modifiers `Ctrl`/`Alt`/`Shift` exact match (Super/Win unsupported); character keys require Ctrl or Alt; named keys `F1`–`F12`, arrows, paging, editing keys; symbols may use aliases (`Plus`, `Minus`, `Equals`, ...). `normalize_char` folds case and shifted punctuation (`+`→`=`, `_`→`-`, `)`→`0`, ...) so `Ctrl+Shift+=` matches both `=` and `+`.
+- `focus_*` actions return `Ignored` when the active tab has a single pane so Alt+Arrows still reach the shell; `resize_*` always consume. `close_window` returns `Exit`. Copy/paste/theme/zoom/scroll/fullscreen dispatch to their App methods.
 - Divider drag is checked in `handle_mouse_press` before pane hit testing; `MouseState.divider_drag` holds the divider across `CursorMoved`/`MouseButton::Released`.
 - Typing goes only to the active pane; it scrolls that pane to bottom and clears its selection.
 - Mouse reporting: SGR (`\x1b[<b;x;yM/m`) when `SGR_MOUSE`, else X10 (`\x1b[M` + 32-offset, 1-based). Shift bypasses reporting for local selection/scroll. Wheel reports 64/65 when app captures mouse, else alternate-scroll arrows in alt screen, else `Scroll::Delta(±3)`.
@@ -134,7 +138,7 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 
 ### Config
 
-- `%APPDATA%\sertty\config.toml`; missing file writes template. Parse errors log to stderr and fall back to defaults.
+- `%APPDATA%\sertty\config.toml`; missing file writes template (including a full `[keys]` section with default shortcuts). Parse errors log to stderr and fall back to defaults. Configs without `[keys]` use built-in defaults; missing actions fall back to defaults.
 - Defaults: github-dark, Cascadia Mono, 14.0, 1.2, padding 10.0, blink on, scrollback 10_000, 1000×640.
 - `App` stores resolved `font_family` via `Renderer::resolve_family` (requested → Cascadia Mono → Cascadia Code → Consolas → Courier New).
 

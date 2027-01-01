@@ -4,7 +4,7 @@ A Windows terminal emulator in Rust. GPU rendered (wgpu + glyphon), VT emulation
 
 ![sertty screenshot](docs/screenshot.png)
 
-Current version: **0.3.0** — see [CHANGELOG.md](CHANGELOG.md).
+Current version: **0.4.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
@@ -62,7 +62,38 @@ window_height = 640
 
 If `font_family` is not installed, sertty falls back to Cascadia Mono → Cascadia Code → Consolas → Courier New.
 
-## Shortcuts
+### Key bindings
+
+All shortcuts live in the `[keys]` table and can be remapped or disabled (`""`). Comma-separated combos add extra bindings.
+
+```toml
+[keys]
+new_tab = "Ctrl+Shift+T"
+close_pane = "Ctrl+Alt+Q"          # remap
+next_theme = ""                     # disable
+copy = "Ctrl+Shift+C, Ctrl+Insert"  # multiple combos
+```
+
+Combo syntax: `Modifiers+Key` with `Ctrl`, `Alt`, `Shift` (no Win/Super). Keys: letters/digits/Unicode chars, symbols (also `Plus`, `Minus`, `Equals`, `Comma`, `Period`, `Slash`, `Backslash`, `Semicolon`, `Quote`, `Backtick`, `BracketLeft`, `BracketRight`), `F1`–`F12`, `Enter`, `Tab`, `Esc`, `Space`, `Backspace`, `Delete`, `Insert`, `Home`, `End`, `PageUp`, `PageDown`, `Left`, `Right`, `Up`, `Down`. Character keys need `Ctrl` or `Alt`. Invalid combos log a warning and fall back to the default.
+
+| Action | Default |
+|---|---|
+| `new_tab` | Ctrl+Shift+T |
+| `close_pane` | Ctrl+Shift+W |
+| `split_right` / `split_down` | Ctrl+Shift+D / Ctrl+Shift+E |
+| `next_tab` / `prev_tab` | Ctrl+Tab / Ctrl+Shift+Tab |
+| `focus_left` / `focus_right` / `focus_up` / `focus_down` | Alt+Left / Right / Up / Down |
+| `resize_left` / `resize_right` / `resize_up` / `resize_down` | Alt+Shift+Left / Right / Up / Down |
+| `copy` / `paste` | Ctrl+Shift+C, Ctrl+Insert / Ctrl+Shift+V, Shift+Insert |
+| `next_theme` | Ctrl+Shift+F |
+| `zoom_in` / `zoom_out` / `zoom_reset` | Ctrl+Shift+= / Ctrl+Shift+- / Ctrl+Shift+0 |
+| `scroll_page_up` / `scroll_page_down` | Shift+PageUp / Shift+PageDown |
+| `fullscreen` | F11 |
+| `close_window` | Alt+F4 |
+
+Right click (copy selection or paste) is not remappable.
+
+## Shortcuts (defaults)
 
 | Key | Action |
 |---|---|
@@ -91,6 +122,7 @@ See [AGENTS.md](AGENTS.md) for the module map, data flow, and design invariants.
 ```
 main.rs      entry + CLI shell override
 config.rs    config file, themes, palettes, color mixing
+keybindings.rs configurable shortcuts: action table, parser, matcher (pure, tested)
 layout.rs    pane split tree, pane geometry, neighbours, tab strip geometry (pure, tested)
 pty.rs       ConPTY process, reader thread, shell resolution
 terminal.rs  alacritty Term wrapper, VT processor, color resolution

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use alacritty_terminal::vte::ansi::Rgb;
@@ -30,6 +31,38 @@ window_height = 640
 # shell = "cmd.exe"
 # shell_args = []
 # working_dir = "C:\\Users\\you"
+
+[keys]
+# Combo syntax: Modifiers+Key. Multiple bindings separated by commas.
+# Modifiers: Ctrl, Alt, Shift (Win/Super not supported).
+# Keys: letters/digits/symbols (Plus, Minus, Equals, Comma, Period, Slash,
+# Backslash, Semicolon, Quote, Backtick, BracketLeft, BracketRight),
+# F1-F12, Enter, Tab, Esc, Space, Backspace, Delete, Insert, Home, End,
+# PageUp, PageDown, Left, Right, Up, Down. Empty string disables an action.
+new_tab = "Ctrl+Shift+T"
+close_pane = "Ctrl+Shift+W"
+split_right = "Ctrl+Shift+D"
+split_down = "Ctrl+Shift+E"
+next_tab = "Ctrl+Tab"
+prev_tab = "Ctrl+Shift+Tab"
+focus_left = "Alt+Left"
+focus_right = "Alt+Right"
+focus_up = "Alt+Up"
+focus_down = "Alt+Down"
+resize_left = "Alt+Shift+Left"
+resize_right = "Alt+Shift+Right"
+resize_up = "Alt+Shift+Up"
+resize_down = "Alt+Shift+Down"
+copy = "Ctrl+Shift+C, Ctrl+Insert"
+paste = "Ctrl+Shift+V, Shift+Insert"
+next_theme = "Ctrl+Shift+F"
+zoom_in = "Ctrl+Shift+="
+zoom_out = "Ctrl+Shift+-"
+zoom_reset = "Ctrl+Shift+0"
+scroll_page_up = "Shift+PageUp"
+scroll_page_down = "Shift+PageDown"
+fullscreen = "F11"
+close_window = "Alt+F4"
 "#;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -47,6 +80,7 @@ pub struct Config {
     pub shell: Option<String>,
     pub shell_args: Vec<String>,
     pub working_dir: Option<String>,
+    pub keys: HashMap<String, String>,
 }
 
 impl Default for Config {
@@ -64,6 +98,7 @@ impl Default for Config {
             shell: None,
             shell_args: Vec::new(),
             working_dir: None,
+            keys: HashMap::new(),
         }
     }
 }

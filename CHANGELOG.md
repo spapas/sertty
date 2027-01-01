@@ -5,6 +5,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+### Added
+
+- Configurable keyboard shortcuts via `[keys]` table in `config.toml`.
+- Action table with defaults for tabs, panes, focus/resize, clipboard, theme, zoom, scrollback, fullscreen and close window.
+- Combo parser: Ctrl/Alt/Shift modifiers, letters/digits/Unicode chars, symbol aliases, F1–F12, editing/navigation keys.
+- Multiple bindings per action (comma-separated), disabling an action with `""`, invalid override warning with default fallback, unknown action warnings.
+- Shifted-punctuation normalization so combos like `Ctrl+Shift+=` match both `=` and `+`.
+- New `keybindings.rs` module with unit tests for parsing, matching, overrides and defaults.
+
 ## [0.3.0] - 2027-01-01
 
 ### Added
@@ -51,7 +62,8 @@ First public release.
 - Config file at `%APPDATA%\sertty\config.toml` with auto-generated template and fallback defaults.
 - Unit tests for key encoding, mouse reports, paste normalization, indexed colors, and OSC color queries.
 
-[Unreleased]: https://github.com/spapas/sertty/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/spapas/sertty/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/spapas/sertty/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/spapas/sertty/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/spapas/sertty/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/spapas/sertty/releases/tag/v0.1.0
