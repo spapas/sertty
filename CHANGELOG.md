@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
+### Changed
+
+- Default shell is now `cmd.exe` when no shell is given via CLI or `config.shell`. PowerShell remains available via `sertty pwsh`, `sertty powershell`, or config.
+- Batched PTY output per pane: chunks are queued and fed once per event-loop wakeup, with a single redraw (or single search refresh) per batch.
+- Removed per-cell string allocations in scene building; ASCII runs append directly into text runs.
+- Cached chrome labels/buffers (tab titles, close/plus marks, search bar) and re-shape only when text/style/font changes.
+- Lowered swapchain frame latency (`desired_maximum_frame_latency = 1`).
+
 ## [0.5.0] - 2027-01-01
 
 ### Added
@@ -74,7 +84,8 @@ First public release.
 - Config file at `%APPDATA%\sertty\config.toml` with auto-generated template and fallback defaults.
 - Unit tests for key encoding, mouse reports, paste normalization, indexed colors, and OSC color queries.
 
-[Unreleased]: https://github.com/spapas/sertty/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/spapas/sertty/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/spapas/sertty/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/spapas/sertty/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/spapas/sertty/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/spapas/sertty/compare/v0.2.0...v0.3.0

@@ -4,7 +4,7 @@ A Windows terminal emulator in Rust. GPU rendered (wgpu + glyphon), VT emulation
 
 ![sertty screenshot](docs/screenshot.png)
 
-Current version: **0.5.0** — see [CHANGELOG.md](CHANGELOG.md).
+Current version: **0.6.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
@@ -12,7 +12,7 @@ Current version: **0.5.0** — see [CHANGELOG.md](CHANGELOG.md).
 - Tabs and split panes (binary split tree), one shell per pane, tab strip with titles, close buttons and new-tab button
 - Resizable panes: drag split dividers with the mouse or use `Alt+Shift+Arrows`
 - Scrollback search: `Ctrl+Shift+F`, case-insensitive substring across scrollback, highlighted matches, next/previous navigation
-- ConPTY shell: `pwsh.exe` (default), `powershell.exe`, `cmd.exe`, or any command
+- ConPTY shell: `cmd.exe` (default), `pwsh.exe`, `powershell.exe`, or any command
 - 16/256 color and 24-bit truecolor, bold, italic, underline, double underline, strikeout, reverse, dim, hidden
 - 9 built-in themes, scrollback, selection (mouse, double-click word, triple-click line), copy/paste, OSC 52
 - Cursor shapes (block, beam, underline, hollow), blinking, block cursor inversion
@@ -33,10 +33,11 @@ cargo build --release
 ## Usage
 
 ```powershell
-sertty                      # default shell (pwsh.exe, else powershell.exe)
-sertty cmd                  # cmd.exe
+sertty                      # default shell (cmd.exe)
+sertty cmd                  # cmd.exe explicitly
 sertty cmd.exe /K "echo hi"
-sertty pwsh -NoLogo
+sertty pwsh -NoLogo         # PowerShell 7
+sertty powershell           # Windows PowerShell
 ```
 
 The first argument is the shell program; the rest are passed as arguments. Without arguments, `shell` from config is used.
@@ -56,7 +57,7 @@ cursor_blink = true
 scrollback = 10000
 window_width = 1000
 window_height = 640
-# shell = "cmd.exe"          # default when unset: pwsh.exe, else powershell.exe
+# shell = "pwsh.exe"         # default when unset: cmd.exe
 # shell_args = []
 # working_dir = "C:\\Users\\you"
 ```

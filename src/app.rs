@@ -141,6 +141,7 @@ pub struct App {
     mouse: MouseState,
     title: String,
     search: SearchState,
+    pending_output: HashMap<PaneId, Vec<u8>>,
 }
 
 impl App {
@@ -179,6 +180,7 @@ impl App {
             mouse: MouseState::default(),
             title: DEFAULT_TITLE.to_string(),
             search: SearchState::default(),
+            pending_output: HashMap::new(),
         }
     }
 
@@ -1737,17 +1739,11 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::PtyOutput(pane_id, bytes) => {
-                if let Some(pane) = self.pane_mut(pane_id) {
-                    pane.terminal.feed(&bytes);
-                }
-                if self.search.open
-                    && self.search.pane_id == Some(pane_id)
-                    && !self.search.query.is_empty()
-                {
-                    self.refresh_search_matches(false);
-                } else {
-                    self.request_redraw();
-                }
+                // Batch chunks and feed/draw once per event-loop wakeup in about_to_wait.
+                self.pending_output
+                    .entry(pane_id)
+                    .or_default()
+                    .extend_from_slice(&bytes);
             }
             UserEvent::PtyClosed(pane_id) => {
                 if self.panes.contains_key(&pane_id) && self.close_pane(pane_id) {
@@ -1759,6 +1755,27 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.pending_output.is_empty() {
+            let pending = std::mem::take(&mut self.pending_output);
+            let mut search_touched = false;
+            for (pane_id, bytes) in pending {
+                if self.search.open
+                    && self.search.pane_id == Some(pane_id)
+                    && !self.search.query.is_empty()
+                {
+                    search_touched = true;
+                }
+                if let Some(pane) = self.pane_mut(pane_id) {
+                    pane.terminal.feed(&bytes);
+                }
+            }
+            if search_touched {
+                self.refresh_search_matches(false);
+            } else {
+                self.request_redraw();
+            }
+        }
+
         if self.window.is_none() || !self.is_blinking() {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;

@@ -203,6 +203,15 @@ struct PaneCache {
     metrics_key: Option<MetricsKey>,
 }
 
+#[derive(Clone, PartialEq)]
+struct ChromeLabel {
+    text: String,
+    bold: bool,
+    color: Rgb,
+    font_size: f32,
+    family: String,
+}
+
 pub struct Renderer {
     instance: Instance,
     device: wgpu::Device,
@@ -224,6 +233,9 @@ pub struct Renderer {
     vertex_capacity: usize,
 
     pane_cache: HashMap<PaneId, PaneCache>,
+    chrome_labels: Vec<ChromeLabel>,
+    chrome_buffers: Vec<Buffer>,
+    chrome_positions: Vec<(f32, f32)>,
 }
 
 impl Renderer {
@@ -252,7 +264,7 @@ impl Renderer {
             .ok_or_else(|| anyhow!("surface has no default configuration"))?;
         surface_config.present_mode = PresentMode::Fifo;
         surface_config.alpha_mode = CompositeAlphaMode::Opaque;
-        surface_config.desired_maximum_frame_latency = 2;
+        surface_config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &surface_config);
 
         let format = surface_config.format;
@@ -286,6 +298,9 @@ impl Renderer {
             vertex_buffer,
             vertex_capacity: MIN_VERTEX_CAPACITY,
             pane_cache: HashMap::new(),
+            chrome_labels: Vec::new(),
+            chrome_buffers: Vec::new(),
+            chrome_positions: Vec::new(),
         })
     }
 
@@ -395,7 +410,37 @@ impl Renderer {
             push_rect(&mut quads, r.x, r.y, r.w, r.h, divider_color);
         }
 
-        let (chrome_buffers, chrome_positions) = build_chrome_text(&mut self.font_system, chrome);
+        // Re-shape chrome labels only when their text, style or font changes.
+        let chrome_specs = build_chrome_labels(chrome);
+        let labels_changed = chrome_specs.len() != self.chrome_labels.len()
+            || chrome_specs
+                .iter()
+                .zip(self.chrome_labels.iter())
+                .any(|((label, _), cached)| label != cached);
+        if labels_changed {
+            let font_size = chrome.font_size.max(8.0);
+            let metrics = Metrics::new(font_size, (font_size * 1.25).round());
+            self.chrome_labels.clear();
+            self.chrome_buffers.clear();
+            self.chrome_positions.clear();
+            for (label, position) in &chrome_specs {
+                let buffer = shape_label(
+                    &mut self.font_system,
+                    metrics,
+                    &label.family,
+                    &label.text,
+                    label.bold,
+                    label.color,
+                );
+                self.chrome_labels.push(label.clone());
+                self.chrome_buffers.push(buffer);
+                self.chrome_positions.push(*position);
+            }
+        } else {
+            for (slot, (_, position)) in self.chrome_positions.iter_mut().zip(chrome_specs.iter()) {
+                *slot = *position;
+            }
+        }
 
         let bounds = TextBounds {
             left: 0,
@@ -424,7 +469,7 @@ impl Renderer {
                 }
             }
         }
-        for (buffer, (left, top)) in chrome_buffers.iter().zip(chrome_positions.iter()) {
+        for (buffer, (left, top)) in self.chrome_buffers.iter().zip(self.chrome_positions.iter()) {
             areas.push(TextArea {
                 buffer,
                 left: *left,
@@ -689,22 +734,35 @@ fn draw_chrome_quads(chrome: &ChromeFrame, quads: &mut Vec<QuadVertex>) {
     }
 }
 
-fn build_chrome_text(
-    font_system: &mut FontSystem,
-    chrome: &ChromeFrame,
-) -> (Vec<Buffer>, Vec<(f32, f32)>) {
+fn build_chrome_labels(chrome: &ChromeFrame) -> Vec<(ChromeLabel, (f32, f32))> {
     let layout = chrome.layout;
     let palette = chrome.palette;
     let font_size = chrome.font_size.max(8.0);
     let line_height = (font_size * 1.25).round();
-    let metrics = Metrics::new(font_size, line_height);
     let bar = layout.bar;
     let top = bar.y + ((bar.h - line_height) * 0.5).max(0.0);
     let tab_bg = mix(palette.background, palette.foreground, 0.06);
     let dim = mix(tab_bg, palette.foreground, 0.62);
     let close_dim = mix(tab_bg, palette.foreground, 0.45);
-    let mut buffers = Vec::new();
-    let mut positions = Vec::new();
+    let family = chrome.font_family.to_string();
+    let mut labels: Vec<(ChromeLabel, (f32, f32))> = Vec::new();
+
+    let push = |labels: &mut Vec<(ChromeLabel, (f32, f32))>,
+                text: &str,
+                bold: bool,
+                color: Rgb,
+                position: (f32, f32)| {
+        labels.push((
+            ChromeLabel {
+                text: text.to_string(),
+                bold,
+                color,
+                font_size,
+                family: family.clone(),
+            },
+            position,
+        ));
+    };
 
     for (index, tab) in chrome.tabs.iter().enumerate() {
         let Some(slot) = layout.tabs.get(index) else {
@@ -712,74 +770,58 @@ fn build_chrome_text(
         };
         let title = truncate_title(tab.title, slot.max_chars);
         let color = if tab.active { palette.foreground } else { dim };
-        buffers.push(shape_label(
-            font_system,
-            metrics,
-            chrome.font_family,
-            &title,
-            tab.active,
-            color,
-        ));
-        positions.push((slot.label.x, top));
+        push(&mut labels, &title, tab.active, color, (slot.label.x, top));
 
         let close_color = if tab.active {
             palette.foreground
         } else {
             close_dim
         };
-        buffers.push(shape_label(
-            font_system,
-            metrics,
-            chrome.font_family,
-            "×",
+        push(
+            &mut labels,
+            "\u{00d7}",
             false,
             close_color,
-        ));
-        positions.push((slot.close.x + (slot.close.w - chrome.char_w) * 0.5, top));
+            (slot.close.x + (slot.close.w - chrome.char_w) * 0.5, top),
+        );
     }
 
-    buffers.push(shape_label(
-        font_system,
-        metrics,
-        chrome.font_family,
+    push(
+        &mut labels,
         "+",
         false,
         close_dim,
-    ));
-    positions.push((layout.plus.x + (layout.plus.w - chrome.char_w) * 0.5, top));
+        (layout.plus.x + (layout.plus.w - chrome.char_w) * 0.5, top),
+    );
 
     if let Some(search) = &chrome.search {
         let rect = search.rect;
         let search_top = rect.y + ((rect.h - line_height) * 0.5).max(0.0);
         let pad = 10.0 * layout.scale;
-        buffers.push(shape_label(
-            font_system,
-            metrics,
-            chrome.font_family,
+        push(
+            &mut labels,
             search.label,
             false,
             palette.foreground,
-        ));
-        positions.push((rect.x + pad, search_top));
+            (rect.x + pad, search_top),
+        );
 
         if !search.status.is_empty() {
             let chars = search.status.chars().count() as f32;
-            buffers.push(shape_label(
-                font_system,
-                metrics,
-                chrome.font_family,
+            push(
+                &mut labels,
                 search.status,
                 false,
                 dim,
-            ));
-            positions.push((
-                (rect.right() - pad - chars * chrome.char_w).max(rect.x + pad),
-                search_top,
-            ));
+                (
+                    (rect.right() - pad - chars * chrome.char_w).max(rect.x + pad),
+                    search_top,
+                ),
+            );
         }
     }
 
-    (buffers, positions)
+    labels
 }
 
 fn shape_label(
@@ -1092,21 +1134,22 @@ fn build_scene(
             if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
             }
-            let mut text = String::new();
-            if flags.contains(Flags::HIDDEN) {
-                text.push(' ');
-            } else {
-                text.push(cell.c);
-                if let Some(extras) = cell.zerowidth() {
-                    text.extend(extras.iter());
-                }
-            }
+            let hidden = flags.contains(Flags::HIDDEN);
+            let ch = if hidden { ' ' } else { cell.c };
+            let extras = if hidden { None } else { cell.zerowidth() };
             let bold = flags.contains(Flags::BOLD);
             let italic = flags.contains(Flags::ITALIC);
-            if !text.is_ascii() {
+            let non_ascii =
+                !ch.is_ascii() || extras.is_some_and(|list| list.iter().any(|c| !c.is_ascii()));
+            if non_ascii {
                 // Isolate non-ASCII cells so fallback advances cannot shift later cells.
                 if let Some(segment) = current.take() {
                     specs.push(segment);
+                }
+                let mut text = String::with_capacity(4);
+                text.push(ch);
+                if let Some(list) = extras {
+                    text.extend(list.iter());
                 }
                 specs.push(SegmentSpec {
                     col,
@@ -1122,20 +1165,30 @@ fn build_scene(
 
             let segment = current.get_or_insert_with(|| SegmentSpec {
                 col,
-                runs: Vec::new(),
+                runs: Vec::with_capacity(1),
             });
             match segment.runs.last_mut() {
                 Some(last)
                     if last.color == text_fg && last.bold == bold && last.italic == italic =>
                 {
-                    last.text.push_str(&text);
+                    last.text.push(ch);
+                    if let Some(list) = extras {
+                        last.text.extend(list.iter());
+                    }
                 }
-                _ => segment.runs.push(TextRun {
-                    text,
-                    color: text_fg,
-                    bold,
-                    italic,
-                }),
+                _ => {
+                    let mut text = String::with_capacity(8);
+                    text.push(ch);
+                    if let Some(list) = extras {
+                        text.extend(list.iter());
+                    }
+                    segment.runs.push(TextRun {
+                        text,
+                        color: text_fg,
+                        bold,
+                        italic,
+                    });
+                }
             }
         }
         if let Some(segment) = current.take() {

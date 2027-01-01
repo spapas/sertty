@@ -121,7 +121,7 @@ fn working_dir(config: &Config) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Pick the CLI override, else the configured shell, else pwsh when installed, else Windows PowerShell.
+/// Pick the CLI override, else the configured shell, else cmd.exe.
 fn shell_command(config: &Config, shell_override: Option<&[String]>) -> (String, Vec<String>) {
     if let Some((program, rest)) = shell_override.and_then(|parts| parts.split_first()) {
         return (normalize_shell(program), rest.to_vec());
@@ -139,13 +139,7 @@ fn shell_command(config: &Config, shell_override: Option<&[String]>) -> (String,
         }
     }
 
-    let program = if find_in_path("pwsh.exe") {
-        "pwsh.exe"
-    } else {
-        "powershell.exe"
-    };
-    let args = default_args(program);
-    (program.to_string(), args)
+    ("cmd.exe".to_string(), Vec::new())
 }
 
 fn normalize_shell(name: &str) -> String {
@@ -168,11 +162,4 @@ fn default_args(program: &str) -> Vec<String> {
     } else {
         Vec::new()
     }
-}
-
-fn find_in_path(exe: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| dir.join(exe).is_file())
 }

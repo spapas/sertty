@@ -108,9 +108,9 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 - One PTY per pane; reader thread sends `UserEvent::PtyOutput(pane_id, bytes)` up to 64 KiB; EOF sends `UserEvent::PtyClosed(pane_id)` which closes that pane (or exits when it was the last one).
 - `Pty::write` ignores errors (dead shell closes its pane on EOF).
 - Shell resolution order in `pty.rs`:
-  1. CLI override: first arg = program, rest = args (`sertty cmd` → `cmd.exe`).
+  1. CLI override: first arg = program, rest = args (`sertty pwsh` → `pwsh.exe`).
   2. `config.shell` (+ `shell_args`, else `-NoLogo` only for pwsh/powershell).
-  3. `pwsh.exe` if found in `PATH`, else `powershell.exe`.
+  3. `cmd.exe` default.
 - `normalize_shell` maps `cmd`→`cmd.exe`, `pwsh`→`pwsh.exe`, `powershell`→`powershell.exe`.
 - Env set in child: `TERM=xterm-256color`, `COLORTERM=truecolor`. cwd: `working_dir` if valid dir, else `%USERPROFILE%`.
 
@@ -136,13 +136,22 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 - Mouse reporting: SGR (`\x1b[<b;x;yM/m`) when `SGR_MOUSE`, else X10 (`\x1b[M` + 32-offset, 1-based). Shift bypasses reporting for local selection/scroll. Wheel reports 64/65 when app captures mouse, else alternate-scroll arrows in alt screen, else `Scroll::Delta(±3)`.
 - Bracketed paste wraps normalized text in `ESC[200~ ... ESC[201~`.
 
+### Performance
+
+- PTY output chunks are accumulated per pane in `App::pending_output` (`UserEvent::PtyOutput` only appends bytes); `about_to_wait` feeds each pane once per event-loop wakeup and requests a single redraw (or refreshes search matches once).
+- Scene building avoids per-cell `String` allocation: ASCII runs append directly into the active `TextRun`, only non-ASCII cells allocate isolated strings.
+- Chrome labels (tab titles, close/plus marks, search label/status) are cached in `Renderer.chrome_labels/chrome_buffers/chrome_positions`; buffers are re-shaped only when label text/style/font changes, positions update every frame.
+- Pane row buffers are cached per `PaneId` and only changed segments are re-shaped (`sync_rows`).
+- Surface uses `desired_maximum_frame_latency = 1` with `PresentMode::Fifo` to keep input latency low.
+- Search active + PTY output refreshes matches per output batch (scrollback scan can be costly with huge history while output floods).
+
 ### Rendering pipeline
 
 - Quad pipeline: one vertex buffer of 6 vertices per rectangle (pixel coordinates), uniform resolution in vertex shader; sRGB→linear conversion done in shader when surface format is sRGB so both quads and glyphon colors match.
 - Full-window background quad is drawn first, then chrome quads (tab bar, active tab, accent underline), pane scenes, pane dividers; wgpu clear is black.
 - Text pass uses `glyphon::TextRenderer` in the same render pass after quads. Glyphs are prepared before `get_current_texture()`; retry paths return without presenting.
 - `Renderer::render(&ChromeFrame, &[PaneFrame])`: `ChromeFrame` holds tab layout, labels, dividers, optional search bar, palette, tab font size/char width; `PaneFrame` holds `pane_id`, `&Term`, and `FrameInfo` (palette, cols/rows, metrics, padding, origin, family, cursor/focus, search matches/current).
-- Chrome labels/close marks/`+` are shaped into temporary `Buffer`s each frame; pane row buffers stay cached per `PaneId`.
+- Chrome labels/close marks/`+`/search text are cached `Buffer`s; see Performance. Pane row buffers stay cached per `PaneId`.
 - Only the active pane gets a visible cursor (`cursor_visible = is_active && App::cursor_visible()`); inactive panes render with `focused=false` and no cursor. When the window is unfocused the active pane draws a hollow block cursor.
 - Font metrics: `Renderer::measure` shapes ten `M`s with `Metrics::new(font_size, cell_h)`; `cell_w = line_w / 10`; `cell_h = round(font_size * line_height)`. Tab label font is `font_size * TAB_FONT_SCALE`, `char_w` scales `cell_w` by the same ratio.
 - Per-pane row cache resets when font family/size/cell height changes (`MetricsKey`).

@@ -28,7 +28,7 @@ cursor_blink = true
 scrollback = 10000
 window_width = 1000
 window_height = 640
-# shell = "cmd.exe"
+# shell = "cmd.exe"          # default; use "pwsh.exe" or "powershell.exe" for PowerShell
 # shell_args = []
 # working_dir = "C:\\Users\\you"
 
