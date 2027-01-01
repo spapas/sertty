@@ -4,13 +4,14 @@ A Windows terminal emulator in Rust. GPU rendered (wgpu + glyphon), VT emulation
 
 ![sertty screenshot](docs/screenshot.png)
 
-Current version: **0.4.0** — see [CHANGELOG.md](CHANGELOG.md).
+Current version: **0.5.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
 - Native Windows window (winit), GPU text rendering with font fallback (CJK, emoji, box drawing)
 - Tabs and split panes (binary split tree), one shell per pane, tab strip with titles, close buttons and new-tab button
 - Resizable panes: drag split dividers with the mouse or use `Alt+Shift+Arrows`
+- Scrollback search: `Ctrl+Shift+F`, case-insensitive substring across scrollback, highlighted matches, next/previous navigation
 - ConPTY shell: `pwsh.exe` (default), `powershell.exe`, `cmd.exe`, or any command
 - 16/256 color and 24-bit truecolor, bold, italic, underline, double underline, strikeout, reverse, dim, hidden
 - 9 built-in themes, scrollback, selection (mouse, double-click word, triple-click line), copy/paste, OSC 52
@@ -85,13 +86,23 @@ Combo syntax: `Modifiers+Key` with `Ctrl`, `Alt`, `Shift` (no Win/Super). Keys: 
 | `focus_left` / `focus_right` / `focus_up` / `focus_down` | Alt+Left / Right / Up / Down |
 | `resize_left` / `resize_right` / `resize_up` / `resize_down` | Alt+Shift+Left / Right / Up / Down |
 | `copy` / `paste` | Ctrl+Shift+C, Ctrl+Insert / Ctrl+Shift+V, Shift+Insert |
-| `next_theme` | Ctrl+Shift+F |
+| `find` | Ctrl+Shift+F |
+| `next_theme` | Ctrl+Shift+Y |
 | `zoom_in` / `zoom_out` / `zoom_reset` | Ctrl+Shift+= / Ctrl+Shift+- / Ctrl+Shift+0 |
 | `scroll_page_up` / `scroll_page_down` | Shift+PageUp / Shift+PageDown |
 | `fullscreen` | F11 |
 | `close_window` | Alt+F4 |
 
 Right click (copy selection or paste) is not remappable.
+
+## Search
+
+`Ctrl+Shift+F` (toggle: `find`) opens the search bar above the active pane and searches its scrollback + screen case-insensitively.
+
+- Type to search; all matches highlight, the current match is brighter (status shows `current/total`)
+- `Enter` next match, `Shift+Enter` previous match (wraps around and scrolls to it)
+- `Backspace` deletes, `Ctrl+V` pastes clipboard into the query
+- `Esc` closes search; switching tabs/panes or closing the pane also closes it
 
 ## Shortcuts (defaults)
 
@@ -106,7 +117,8 @@ Right click (copy selection or paste) is not remappable.
 | Alt+Shift+Arrows | Resize active pane |
 | Ctrl+Shift+C / Ctrl+Insert | Copy selection |
 | Ctrl+Shift+V / Shift+Insert | Paste |
-| Ctrl+Shift+F | Next theme |
+| Ctrl+Shift+F | Search scrollback (toggle) |
+| Ctrl+Shift+Y | Next theme |
 | Ctrl+Shift+= / - / 0 | Font zoom in / out / reset |
 | Shift+PageUp / PageDown | Scrollback |
 | F11 | Fullscreen |
@@ -124,6 +136,7 @@ main.rs      entry + CLI shell override
 config.rs    config file, themes, palettes, color mixing
 keybindings.rs configurable shortcuts: action table, parser, matcher (pure, tested)
 layout.rs    pane split tree, pane geometry, neighbours, tab strip geometry (pure, tested)
+search.rs    scrollback substring matcher over grid cells (pure, tested)
 pty.rs       ConPTY process, reader thread, shell resolution
 terminal.rs  alacritty Term wrapper, VT processor, color resolution
 input.rs     keyboard/mouse encoding, paste normalization

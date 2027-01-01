@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-01
+
+### Added
+
+- Scrollback search bar: open/toggle with `find` action (default `Ctrl+Shift+F`); searches active pane history + screen case-insensitively.
+- Match highlighting on the terminal grid: all matches highlighted, current match brighter with contrasting text.
+- Navigation: Enter next match, Shift+Enter previous with wrap-around and automatic scroll to match; status shows `current/total` or `no matches`.
+- Search bar input: typing, Backspace, Ctrl+V paste, IME composition commit, Esc to close; search clears on tab/pane change.
+- `search.rs` pure substring matcher over grid cells (wide chars, Unicode case folding) with unit tests.
+- Layout integration: search strip shrinks content area while open and restores on close.
+- `find` configurable action in `[keys]`; `next_theme` default moved to `Ctrl+Shift+Y`.
+
 ## [0.4.0] - 2027-01-01
 
 ### Added
@@ -62,7 +74,8 @@ First public release.
 - Config file at `%APPDATA%\sertty\config.toml` with auto-generated template and fallback defaults.
 - Unit tests for key encoding, mouse reports, paste normalization, indexed colors, and OSC color queries.
 
-[Unreleased]: https://github.com/spapas/sertty/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/spapas/sertty/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/spapas/sertty/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/spapas/sertty/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/spapas/sertty/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/spapas/sertty/compare/v0.1.0...v0.2.0

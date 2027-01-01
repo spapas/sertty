@@ -26,7 +26,8 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 use crate::config::{Palette, mix};
-use crate::layout::{ChromeLayout, Divider, PaneId, truncate_title};
+use crate::layout::{ChromeLayout, Divider, PaneId, Rect, truncate_title};
+use crate::search::SearchMatch;
 use crate::terminal::{EventProxy, resolve_color, resolve_named};
 
 const BG_OVERLAP: f32 = 0.5;
@@ -116,6 +117,14 @@ pub struct FrameInfo<'a> {
     pub font_family: &'a str,
     pub cursor_visible: bool,
     pub focused: bool,
+    pub search_matches: &'a [SearchMatch],
+    pub search_current: Option<usize>,
+}
+
+pub struct SearchFrame<'a> {
+    pub rect: Rect,
+    pub label: &'a str,
+    pub status: &'a str,
 }
 
 pub struct ChromeTab<'a> {
@@ -127,6 +136,7 @@ pub struct ChromeFrame<'a> {
     pub layout: &'a ChromeLayout,
     pub tabs: &'a [ChromeTab<'a>],
     pub dividers: &'a [Divider],
+    pub search: Option<SearchFrame<'a>>,
     pub palette: &'a Palette,
     pub font_family: &'a str,
     pub font_size: f32,
@@ -669,6 +679,14 @@ fn draw_chrome_quads(chrome: &ChromeFrame, quads: &mut Vec<QuadVertex>) {
             accent,
         );
     }
+
+    if let Some(search) = &chrome.search {
+        let rect = search.rect;
+        let search_bg = rgb_array(mix(palette.background, palette.foreground, 0.09));
+        let border = rgb_array(mix(palette.background, palette.foreground, 0.22));
+        push_rect(quads, rect.x, rect.y, rect.w, rect.h, search_bg);
+        push_rect(quads, rect.x, rect.bottom() - 1.0, rect.w, 1.0, border);
+    }
 }
 
 fn build_chrome_text(
@@ -729,6 +747,37 @@ fn build_chrome_text(
         close_dim,
     ));
     positions.push((layout.plus.x + (layout.plus.w - chrome.char_w) * 0.5, top));
+
+    if let Some(search) = &chrome.search {
+        let rect = search.rect;
+        let search_top = rect.y + ((rect.h - line_height) * 0.5).max(0.0);
+        let pad = 10.0 * layout.scale;
+        buffers.push(shape_label(
+            font_system,
+            metrics,
+            chrome.font_family,
+            search.label,
+            false,
+            palette.foreground,
+        ));
+        positions.push((rect.x + pad, search_top));
+
+        if !search.status.is_empty() {
+            let chars = search.status.chars().count() as f32;
+            buffers.push(shape_label(
+                font_system,
+                metrics,
+                chrome.font_family,
+                search.status,
+                false,
+                dim,
+            ));
+            positions.push((
+                (rect.right() - pad - chars * chrome.char_w).max(rect.x + pad),
+                search_top,
+            ));
+        }
+    }
 
     (buffers, positions)
 }
@@ -918,15 +967,28 @@ fn build_scene(
     let bg_default = rgb_array(palette.background);
     let selection_color = rgb_array(palette.selection);
     let cursor_color = rgb_array(resolve_named(NamedColor::Cursor, dynamic, palette));
+    let highlight_normal = rgb_array(mix(palette.background, palette.ansi[3], 0.42));
+    let highlight_current = rgb_array(mix(palette.ansi[3], palette.foreground, 0.18));
 
     let cursor_visible = info.cursor_visible && cursor_shape != CursorShape::Hidden;
     let block_fill = cursor_visible && info.focused && cursor_shape == CursorShape::Block;
     let underline_h = (info.metrics.font_size * UNDERLINE_FACTOR).round().max(1.0);
 
+    // Search matches are sorted by line then column (produced by search scanning).
+    let search = info.search_matches;
+    let mut match_cursor = 0usize;
     let mut rows: Vec<Vec<SegmentSpec>> = Vec::with_capacity(info.rows);
 
     for row in 0..info.rows {
         let line = Line(row as i32 - display_offset);
+        while match_cursor < search.len() && search[match_cursor].line < line.0 {
+            match_cursor += 1;
+        }
+        let line_start = match_cursor;
+        while match_cursor < search.len() && search[match_cursor].line == line.0 {
+            match_cursor += 1;
+        }
+        let line_matches = &search[line_start..match_cursor];
         let row_top = pad_y + row as f32 * ch;
         let mut specs: Vec<SegmentSpec> = Vec::new();
         let mut current: Option<SegmentSpec> = None;
@@ -960,11 +1022,22 @@ fn build_scene(
                 .as_ref()
                 .is_some_and(|range| range.contains(point));
             let is_cursor_cell = block_fill && cursor_point == point;
+            let search_hit = line_matches.iter().enumerate().find_map(|(offset, m)| {
+                (col >= m.start_col && col <= m.end_col).then_some(line_start + offset)
+            });
 
             let mut cell_bg = rgb_array(bg);
             let mut text_fg = rgb_array(fg);
             if selected {
                 cell_bg = selection_color;
+            }
+            if let Some(match_index) = search_hit {
+                if Some(match_index) == info.search_current {
+                    cell_bg = highlight_current;
+                    text_fg = bg_default;
+                } else {
+                    cell_bg = highlight_normal;
+                }
             }
             if is_cursor_cell {
                 // Cursor card overrides selection; glyph is painted in the old background color.

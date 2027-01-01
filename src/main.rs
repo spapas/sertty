@@ -7,6 +7,7 @@ mod keybindings;
 mod layout;
 mod pty;
 mod renderer;
+mod search;
 mod terminal;
 
 use winit::event_loop::{ControlFlow, EventLoop};

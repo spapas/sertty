@@ -51,7 +51,8 @@ Single UI thread owns `App`, `Renderer`, all `Pane`s and `Tab`s. Each pane has i
 | `pty.rs` | `UserEvent` enum (`PtyOutput(PaneId, bytes)`, `PtyClosed(PaneId)`, `Term(PaneId, Event)`), `Pty` (spawn/resize/write/kill), `shell_command` resolution, `working_dir`, reader thread. Knows nothing about rendering. |
 | `terminal.rs` | `EventProxy { proxy, pane_id }` (`EventListener` → `UserEvent::Term(pane_id, event)`), `Terminal` wrapper (`Term<EventProxy>` + `Processor`), `resolve_color`, `resolve_named`, `resolve_osc_color`. Owns color resolution rules. |
 | `input.rs` | Pure functions: `encode_key(KeyEvent, ModifiersState, KeyModes)`, `mouse_report`, `mouse_modifier_bits`, `paste_bytes`. Unit tested. |
-| `keybindings.rs` | Configurable shortcuts: `Action` enum + `ACTIONS` table (name, default combos), `Combo` parser (`parse_combo`, `normalize_char`), `Bindings::from_config` overrides, `Combo::matches`/`matches_key`. Unit tested. |
+| `keybindings.rs` | Configurable shortcuts: `Action` enum + `ACTIONS` table (name, default combos, including `find` = Ctrl+Shift+F and `next_theme` = Ctrl+Shift+Y), `Combo` parser (`parse_combo`, `normalize_char`), `Bindings::from_config` overrides, `Combo::matches`/`matches_key`. Unit tested. |
+| `search.rs` | Pure scrollback search: `SearchMatch { line, start_col, end_col }`, `lowercase_chars`, `find_line_matches(line, cells, query)` over `(char, start_col, width)` cell runs; case-insensitive, non-overlapping left-to-right. Unit tested. |
 | `renderer.rs` | `Renderer` (wgpu device/surface/pipeline + glyphon atlas/renderer), `measure`, `resolve_family`, `render(&ChromeFrame, &[PaneFrame])`, per-pane scene building (`build_scene`), `PaneCache` per `PaneId` of row/segment buffers, chrome quads/labels, quad shader. Reads `&Term` only. |
 | `app.rs` | `App` state machine: window lifecycle, tabs (`Vec<Tab>`) + panes (`HashMap<PaneId, Pane>`), relayout of all tabs, tab strip clicks, shortcuts, selection, mouse, wheel, clipboard, terminal event routing by `PaneId`, cursor blink timer. Calls into the modules above; no raw wgpu calls. |
 
@@ -119,7 +120,17 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 - Shortcuts are configurable via `Config.keys` (`[keys]` table, action name → combo spec string). `App::new` builds `Bindings::from_config`; `App::handle_key` first asks `bindings.action_for(event, mods)` and dispatches `run_action(action)` → `ActionOutcome::{Consumed, Ignored, Exit}`, else falls through to `encode_key`. `handle_key` returns `true` only on exit (last pane closed / `close_window`).
 - Defaults live in `keybindings::ACTIONS` and mirror the config template. Overrides replace defaults; empty string disables an action; comma-separated combos allowed; invalid specs log and fall back to default; unknown action names warn.
 - Combo parsing: modifiers `Ctrl`/`Alt`/`Shift` exact match (Super/Win unsupported); character keys require Ctrl or Alt; named keys `F1`–`F12`, arrows, paging, editing keys; symbols may use aliases (`Plus`, `Minus`, `Equals`, ...). `normalize_char` folds case and shifted punctuation (`+`→`=`, `_`→`-`, `)`→`0`, ...) so `Ctrl+Shift+=` matches both `=` and `+`.
-- `focus_*` actions return `Ignored` when the active tab has a single pane so Alt+Arrows still reach the shell; `resize_*` always consume. `close_window` returns `Exit`. Copy/paste/theme/zoom/scroll/fullscreen dispatch to their App methods.
+- `focus_*` actions return `Ignored` when the active tab has a single pane so Alt+Arrows still reach the shell; `resize_*` always consume. `close_window` returns `Exit`. Copy/paste/find/theme/zoom/scroll/fullscreen dispatch to their App methods. `find` toggles the search bar (`open_search`/`cancel_search`).
+- While `App.search.open`, `handle_key` calls `handle_search_key` first: Esc closes, Enter/Shift+Enter cycle matches, Backspace edits, Ctrl+V pastes into the query (returns consumed), printable `KeyEvent.text` appends. Ctrl/Alt combos other than Ctrl+V return false so global shortcuts still work (and changing tab/pane closes search). `Ime::Commit` appends to the search query instead of the shell.
+
+### Scrollback search
+
+- `SearchState { open, pane_id, query, matches: Vec<SearchMatch>, current: Option<usize> }` lives in `App`; search belongs to one pane at a time and is cancelled on tab/pane switch, split, close, new tab, or mouse focus change.
+- Opening search adds a `SEARCH_BAR_HEIGHT` strip below the tab bar (`App::search_bar_height`, included in `content_rect`), shrinking panes via relayout; closing removes it.
+- `collect_matches` walks every grid line from `topmost_line` to `bottommost_line`, skips wide spacers (`WIDE_CHAR_SPACER` / `LEADING_WIDE_CHAR_SPACER`), records `(char, col, width)` with width 2 for `Flags::WIDE_CHAR`, and calls `search::find_line_matches`. Matches are sorted by line then column.
+- After typing, `current` selects the last (bottom-most) match and `scroll_to_current_match` centers it (`desired_offset = -(line - rows/3)`, clamped to history). Enter/Shift+Enter wrap with `rem_euclid`. PTY output on the searched pane and relayout both refresh matches without changing scroll.
+- Renderer: `FrameInfo.search_matches/search_current` carry matches only for the searched pane. `build_scene` walks matches by increasing line, highlights matched cells (`highlight_normal = mix(bg, ansi[3], 0.42)`), current match uses `mix(ansi[3], fg, 0.18)` with background-colored text; selection is applied before search highlight, cursor overrides both.
+- Chrome: `ChromeFrame.search: Option<SearchFrame { rect, label, status }>`; App builds `label = "Find: query_"` and status (`no matches` or `current/total`), renderer draws the bar background/border and label/status text (status right-aligned via `char_w`).
 - Divider drag is checked in `handle_mouse_press` before pane hit testing; `MouseState.divider_drag` holds the divider across `CursorMoved`/`MouseButton::Released`.
 - Typing goes only to the active pane; it scrolls that pane to bottom and clears its selection.
 - Mouse reporting: SGR (`\x1b[<b;x;yM/m`) when `SGR_MOUSE`, else X10 (`\x1b[M` + 32-offset, 1-based). Shift bypasses reporting for local selection/scroll. Wheel reports 64/65 when app captures mouse, else alternate-scroll arrows in alt screen, else `Scroll::Delta(±3)`.
@@ -130,7 +141,7 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 - Quad pipeline: one vertex buffer of 6 vertices per rectangle (pixel coordinates), uniform resolution in vertex shader; sRGB→linear conversion done in shader when surface format is sRGB so both quads and glyphon colors match.
 - Full-window background quad is drawn first, then chrome quads (tab bar, active tab, accent underline), pane scenes, pane dividers; wgpu clear is black.
 - Text pass uses `glyphon::TextRenderer` in the same render pass after quads. Glyphs are prepared before `get_current_texture()`; retry paths return without presenting.
-- `Renderer::render(&ChromeFrame, &[PaneFrame])`: `ChromeFrame` holds tab layout, labels, dividers, palette, tab font size/char width; `PaneFrame` holds `pane_id`, `&Term`, and `FrameInfo` (palette, cols/rows, metrics, padding, origin, family, cursor/focus).
+- `Renderer::render(&ChromeFrame, &[PaneFrame])`: `ChromeFrame` holds tab layout, labels, dividers, optional search bar, palette, tab font size/char width; `PaneFrame` holds `pane_id`, `&Term`, and `FrameInfo` (palette, cols/rows, metrics, padding, origin, family, cursor/focus, search matches/current).
 - Chrome labels/close marks/`+` are shaped into temporary `Buffer`s each frame; pane row buffers stay cached per `PaneId`.
 - Only the active pane gets a visible cursor (`cursor_visible = is_active && App::cursor_visible()`); inactive panes render with `focused=false` and no cursor. When the window is unfocused the active pane draws a hollow block cursor.
 - Font metrics: `Renderer::measure` shapes ten `M`s with `Metrics::new(font_size, cell_h)`; `cell_w = line_w / 10`; `cell_h = round(font_size * line_height)`. Tab label font is `font_size * TAB_FONT_SCALE`, `char_w` scales `cell_w` by the same ratio.
@@ -138,7 +149,7 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 
 ### Config
 
-- `%APPDATA%\sertty\config.toml`; missing file writes template (including a full `[keys]` section with default shortcuts). Parse errors log to stderr and fall back to defaults. Configs without `[keys]` use built-in defaults; missing actions fall back to defaults.
+- `%APPDATA%\sertty\config.toml`; missing file writes template (including a full `[keys]` section with default shortcuts). Parse errors log to stderr and fall back to defaults. Configs without `[keys]` use built-in defaults; missing actions fall back to defaults. Older configs that still set `next_theme = "Ctrl+Shift+F"` conflict with the `find` default; users should update to `Ctrl+Shift+Y`.
 - Defaults: github-dark, Cascadia Mono, 14.0, 1.2, padding 10.0, blink on, scrollback 10_000, 1000×640.
 - `App` stores resolved `font_family` via `Renderer::resolve_family` (requested → Cascadia Mono → Cascadia Code → Consolas → Courier New).
 

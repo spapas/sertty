@@ -3,28 +3,33 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, WindowSize};
-use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use arboard::Clipboard;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::ModifiersState;
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::config::{Config, Palette, THEMES, palette, theme_index};
 use crate::input::{self, KeyModes, mouse_modifier_bits};
 use crate::keybindings::{Action, Bindings};
 use crate::layout::{
-    ChromeLayout, DIVIDER_WIDTH, Direction, Divider, PaneId, PaneNode, PaneRect, Rect, SplitAxis,
-    TAB_BAR_HEIGHT, TAB_FONT_SCALE, layout_tree, neighbor, split_rect,
+    ChromeLayout, DIVIDER_WIDTH, Direction, Divider, PaneId, PaneNode, PaneRect, Rect,
+    SEARCH_BAR_HEIGHT, SplitAxis, TAB_BAR_HEIGHT, TAB_FONT_SCALE, layout_tree, neighbor,
+    split_rect,
 };
 use crate::pty::{Pty, UserEvent};
-use crate::renderer::{ChromeFrame, ChromeTab, FrameInfo, LayoutMetrics, PaneFrame, Renderer};
+use crate::renderer::{
+    ChromeFrame, ChromeTab, FrameInfo, LayoutMetrics, PaneFrame, Renderer, SearchFrame,
+};
+use crate::search::{SearchMatch, find_line_matches, lowercase_chars};
 use crate::terminal::{Terminal, resolve_osc_color};
 
 const DEFAULT_TITLE: &str = "sertty";
@@ -77,6 +82,15 @@ struct DividerDrag {
     divider: Divider,
 }
 
+#[derive(Default)]
+struct SearchState {
+    open: bool,
+    pane_id: Option<PaneId>,
+    query: String,
+    matches: Vec<SearchMatch>,
+    current: Option<usize>,
+}
+
 /// Selection and mouse-reporting state.
 #[derive(Default)]
 struct MouseState {
@@ -126,6 +140,7 @@ pub struct App {
     next_blink: Instant,
     mouse: MouseState,
     title: String,
+    search: SearchState,
 }
 
 impl App {
@@ -163,6 +178,7 @@ impl App {
             next_blink: Instant::now(),
             mouse: MouseState::default(),
             title: DEFAULT_TITLE.to_string(),
+            search: SearchState::default(),
         }
     }
 
@@ -269,12 +285,199 @@ impl App {
         let size = window.inner_size();
         let w = size.width as f32;
         let h = size.height as f32;
-        Rect::new(
-            0.0,
-            self.tab_bar_height,
-            w,
-            (h - self.tab_bar_height).max(0.0),
-        )
+        let top = self.tab_bar_height + self.search_bar_height();
+        Rect::new(0.0, top, w, (h - top).max(0.0))
+    }
+
+    fn search_bar_height(&self) -> f32 {
+        if !self.search.open {
+            return 0.0;
+        }
+        let Some(window) = &self.window else {
+            return 0.0;
+        };
+        let avail = (window.inner_size().height as f32 - self.tab_bar_height).max(0.0);
+        (SEARCH_BAR_HEIGHT * self.scale).min(avail)
+    }
+
+    fn open_search(&mut self) {
+        let Some(pane_id) = self.active_pane_id() else {
+            return;
+        };
+        self.search = SearchState {
+            open: true,
+            pane_id: Some(pane_id),
+            query: String::new(),
+            matches: Vec::new(),
+            current: None,
+        };
+        self.relayout();
+        self.request_redraw();
+    }
+
+    /// Close the search bar and clear highlights, restoring pane sizes.
+    fn cancel_search(&mut self) {
+        if !self.search.open {
+            return;
+        }
+        self.search = SearchState::default();
+        self.relayout();
+        self.request_redraw();
+    }
+
+    fn collect_matches(pane: &Pane, query: &str) -> Vec<SearchMatch> {
+        let query_chars = lowercase_chars(query);
+        if query_chars.is_empty() {
+            return Vec::new();
+        }
+        let term = pane.terminal.term();
+        let grid = term.grid();
+        let cols = grid.columns();
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        let mut cells: Vec<(char, usize, usize)> = Vec::with_capacity(cols);
+        let mut matches = Vec::new();
+        for line in top..=bottom {
+            cells.clear();
+            for col in 0..cols {
+                let cell = &grid[Point::new(Line(line), Column(col))];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+                    2
+                } else {
+                    1
+                };
+                cells.push((cell.c, col, width));
+            }
+            matches.extend(find_line_matches(line, &cells, &query_chars));
+        }
+        matches
+    }
+
+    fn refresh_search_matches(&mut self, typed: bool) {
+        if !self.search.open {
+            return;
+        }
+        if self.search.query.is_empty() {
+            self.search.matches.clear();
+            self.search.current = None;
+            self.request_redraw();
+            return;
+        }
+        let Some(pane_id) = self.search.pane_id else {
+            return;
+        };
+        let query = self.search.query.clone();
+        let matches = self
+            .pane(pane_id)
+            .map(|pane| Self::collect_matches(pane, &query))
+            .unwrap_or_default();
+        let len = matches.len();
+        self.search.matches = matches;
+        if typed {
+            self.search.current = len.checked_sub(1);
+            if len > 0 {
+                self.scroll_to_current_match();
+            }
+        } else if len == 0 {
+            self.search.current = None;
+        } else {
+            self.search.current = Some(self.search.current.unwrap_or(len - 1).min(len - 1));
+        }
+        self.request_redraw();
+    }
+
+    fn scroll_to_current_match(&mut self) {
+        let Some(pane_id) = self.search.pane_id else {
+            return;
+        };
+        let Some(index) = self.search.current else {
+            return;
+        };
+        let Some(found) = self.search.matches.get(index).copied() else {
+            return;
+        };
+        let Some(pane) = self.pane_mut(pane_id) else {
+            return;
+        };
+        let rows = pane.rows.max(1) as i32;
+        let target_top = found.line - rows / 3;
+        let desired =
+            ((-target_top).max(0) as usize).min(pane.terminal.term().grid().history_size());
+        let current = pane.terminal.term().grid().display_offset();
+        let delta = desired as i32 - current as i32;
+        if delta != 0 {
+            pane.terminal.scroll(Scroll::Delta(delta));
+        }
+    }
+
+    fn search_step(&mut self, delta: isize) {
+        let len = self.search.matches.len();
+        if len == 0 {
+            return;
+        }
+        let current = self.search.current.unwrap_or(len - 1);
+        let next = (current as isize + delta).rem_euclid(len as isize) as usize;
+        self.search.current = Some(next);
+        self.scroll_to_current_match();
+        self.request_redraw();
+    }
+
+    fn search_append(&mut self, text: &str) {
+        for ch in text.chars() {
+            if !ch.is_control() {
+                self.search.query.push(ch);
+            }
+        }
+        self.refresh_search_matches(true);
+    }
+
+    fn handle_search_key(&mut self, event: &KeyEvent) -> bool {
+        let mods = self.modifiers;
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.cancel_search();
+                return true;
+            }
+            Key::Named(NamedKey::Enter) => {
+                self.search_step(if mods.shift_key() { -1 } else { 1 });
+                return true;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.search.query.pop();
+                self.refresh_search_matches(true);
+                return true;
+            }
+            _ => {}
+        }
+        if mods.control_key() && !mods.alt_key() {
+            if let Key::Character(chars) = &event.logical_key {
+                if chars.eq_ignore_ascii_case("v") {
+                    if let Some(text) = Clipboard::new()
+                        .ok()
+                        .and_then(|mut clipboard| clipboard.get_text().ok())
+                    {
+                        self.search_append(&text);
+                    }
+                }
+            }
+            return false;
+        }
+        if mods.alt_key() {
+            return false;
+        }
+        if let Some(text) = event.text.as_ref() {
+            if !text.chars().any(char::is_control) {
+                self.search_append(text);
+                return true;
+            }
+        }
+        matches!(&event.logical_key, Key::Character(_) | Key::Named(_))
     }
 
     fn divider_width(&self) -> f32 {
@@ -418,6 +621,10 @@ impl App {
                 pty.resize(rows, cols, pixel_w, pixel_h);
             }
         }
+
+        if self.search.open && !self.search.query.is_empty() {
+            self.refresh_search_matches(false);
+        }
     }
 
     fn spawn_pane_in_rect(&mut self, rect: Rect) -> Option<PaneId> {
@@ -475,6 +682,7 @@ impl App {
     }
 
     fn new_tab(&mut self) {
+        self.cancel_search();
         let rect = self.content_rect();
         let Some(id) = self.spawn_pane_in_rect(rect) else {
             return;
@@ -491,6 +699,7 @@ impl App {
     }
 
     fn split_active(&mut self, axis: SplitAxis) {
+        self.cancel_search();
         let Some(tab_index) = self.tabs.get(self.active_tab).map(|_| self.active_tab) else {
             return;
         };
@@ -523,6 +732,7 @@ impl App {
 
     /// Close one pane. Returns true when the last pane/tab was closed (exit app).
     fn close_pane(&mut self, pane_id: PaneId) -> bool {
+        self.cancel_search();
         let Some(tab_index) = self.tabs.iter().position(|tab| tab.root.contains(pane_id)) else {
             return false;
         };
@@ -573,6 +783,7 @@ impl App {
         if index >= self.tabs.len() {
             return false;
         }
+        self.cancel_search();
         let leaves = self.tabs[index].root.leaves();
         for pane_id in leaves {
             self.panes.remove(&pane_id);
@@ -604,6 +815,7 @@ impl App {
         if index >= self.tabs.len() || index == self.active_tab {
             return;
         }
+        self.cancel_search();
         self.active_tab = index;
         self.reset_blink();
         self.update_window_title();
@@ -630,6 +842,7 @@ impl App {
         if active == next {
             return;
         }
+        self.cancel_search();
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.active = next;
         }
@@ -748,6 +961,9 @@ impl App {
 
     fn handle_key(&mut self, event: &KeyEvent) -> bool {
         let mods = self.modifiers;
+        if self.search.open && self.handle_search_key(event) {
+            return false;
+        }
         if let Some(action) = self.bindings.action_for(event, mods) {
             match self.run_action(action) {
                 ActionOutcome::Exit => return true,
@@ -853,6 +1069,10 @@ impl App {
                 self.paste_clipboard();
                 ActionOutcome::Consumed
             }
+            Action::Find => {
+                self.open_search();
+                ActionOutcome::Consumed
+            }
             Action::NextTheme => {
                 self.cycle_theme();
                 ActionOutcome::Consumed
@@ -923,6 +1143,7 @@ impl App {
             return false;
         };
         if self.active_pane_id() != Some(pane_id) {
+            self.cancel_search();
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                 tab.active = pane_id;
             }
@@ -1324,6 +1545,37 @@ impl App {
             })
             .collect();
 
+        let search_info = if self.search.open {
+            let status = if self.search.query.is_empty() {
+                String::new()
+            } else if self.search.matches.is_empty() {
+                "no matches".to_string()
+            } else {
+                format!(
+                    "{}/{}",
+                    self.search.current.map(|i| i + 1).unwrap_or(0),
+                    self.search.matches.len()
+                )
+            };
+            let label = format!("Find: {}_", self.search.query);
+            let rect = Rect::new(
+                0.0,
+                self.tab_bar_height,
+                size.width as f32,
+                self.search_bar_height(),
+            );
+            Some((rect, label, status))
+        } else {
+            None
+        };
+        let search_frame = search_info
+            .as_ref()
+            .map(|(rect, label, status)| SearchFrame {
+                rect: *rect,
+                label: label.as_str(),
+                status: status.as_str(),
+            });
+
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
@@ -1331,18 +1583,26 @@ impl App {
             layout: &layout,
             tabs: &chrome_tabs,
             dividers: &dividers,
+            search: search_frame,
             palette,
             font_family: &self.font_family,
             font_size: tab_font_size,
             char_w,
         };
 
+        let empty_matches: &[SearchMatch] = &[];
         let mut pane_frames: Vec<PaneFrame<'_>> = Vec::with_capacity(pane_rects.len());
         for layout_pane in &pane_rects {
             let Some(pane) = self.panes.get(&layout_pane.id) else {
                 continue;
             };
             let is_active = Some(layout_pane.id) == active_id;
+            let (search_matches, search_current) =
+                if self.search.open && self.search.pane_id == Some(layout_pane.id) {
+                    (self.search.matches.as_slice(), self.search.current)
+                } else {
+                    (empty_matches, None)
+                };
             let info = FrameInfo {
                 palette,
                 cols: pane.cols,
@@ -1355,6 +1615,8 @@ impl App {
                 font_family: &self.font_family,
                 cursor_visible: is_active && cursor_on,
                 focused: is_active && focused_window,
+                search_matches,
+                search_current,
             };
             pane_frames.push(PaneFrame {
                 pane_id: layout_pane.id,
@@ -1440,7 +1702,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
-                if let Some(pane_id) = self.active_pane_id() {
+                if self.search.open {
+                    self.search_append(&text);
+                } else if let Some(pane_id) = self.active_pane_id() {
                     self.scroll_to_bottom(pane_id);
                     self.reset_blink();
                     self.write_pty(pane_id, text.as_bytes());
@@ -1476,7 +1740,14 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(pane) = self.pane_mut(pane_id) {
                     pane.terminal.feed(&bytes);
                 }
-                self.request_redraw();
+                if self.search.open
+                    && self.search.pane_id == Some(pane_id)
+                    && !self.search.query.is_empty()
+                {
+                    self.refresh_search_matches(false);
+                } else {
+                    self.request_redraw();
+                }
             }
             UserEvent::PtyClosed(pane_id) => {
                 if self.panes.contains_key(&pane_id) && self.close_pane(pane_id) {

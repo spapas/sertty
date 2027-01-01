@@ -13,6 +13,7 @@ pub const TAB_MAX_WIDTH: f32 = 190.0;
 pub const TAB_CLOSE_ZONE: f32 = 22.0;
 pub const TAB_PLUS_WIDTH: f32 = 34.0;
 pub const TAB_FONT_SCALE: f32 = 0.84;
+pub const SEARCH_BAR_HEIGHT: f32 = 30.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
