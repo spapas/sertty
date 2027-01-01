@@ -16,26 +16,30 @@ Guidance for contributors and coding agents working on sertty.
 ## Data flow
 
 ```
-                  UI thread (winit event loop)                     PTY reader thread
+                  UI thread (winit event loop)                     PTY reader thread (one per pane)
   +------------------------------------------------------------+   +------------------+
   | App (app.rs)                                               |   | read() 64 KiB    |
-  |   keyboard/mouse -> input.rs -> bytes                       |   | chunks           |
-  |   bytes -> Pty::write() ------------------------------------+-->| shell (ConPTY)   |
-  |                                                             |   +------------------+
-  |   UserEvent::PtyOutput(Vec<u8>) <--------------------------- EventLoopProxy
-  |   -> Terminal::feed()                                       |
-  |      vte Processor -> alacritty Term<EventProxy> grid        |   UserEvent::Term(Event)
-  |      (EventProxy -> EventLoopProxy -> app.rs handles OSC)   |<-- title, clipboard,
+  |   tabs: Vec<Tab> { root: PaneNode, active: PaneId }        |   | chunks           |
+  |   panes: HashMap<PaneId, Pane { Terminal, Pty, grid }>     |   +------------------+
+  |   keyboard/mouse -> input.rs -> bytes                       |         |
+  |   bytes -> active/clicked pane Pty::write() ---------------+-->+------------------+
+  |                                                             |   | shell (ConPTY)   |
+  |   UserEvent::PtyOutput(pane_id, Vec<u8>) <------------------ EventLoopProxy
+  |   -> pane.terminal.feed()                                   |
+  |      vte Processor -> alacritty Term<EventProxy> grid        |   UserEvent::Term(pane_id, Event)
+  |      (EventProxy carries pane_id -> app.rs handles OSC)     |<-- title, clipboard,
   |                                                             |    color queries...
-  |   WindowEvent::RedrawRequested -> Renderer::render()        |
-  |      build_scene(Term) -> quads + SegmentSpec per row        |
-  |      sync_rows() -> cached cosmic-text Buffers               |
-  |      wgpu pass: quads (bg/selection/cursor/underline) then  |
-  |                 glyphon text                                 |
+  |   WindowEvent::RedrawRequested -> Renderer::render(chrome, panes) |
+  |      layout_tree(tab) -> PaneRects + dividers                 |
+  |      per visible pane: build_scene(Term) -> quads + SegmentSpec |
+  |      sync_rows(pane_cache[pane_id]) -> cosmic-text Buffers   |
+  |      chrome tab bar quads + label buffers                    |
+  |      wgpu pass: quads (bg/selection/cursor/underline/chrome) |
+  |                 then glyphon text                            |
   +------------------------------------------------------------+
 ```
 
-Single UI thread owns `App`, `Renderer`, `Terminal`. The PTY reader thread only reads bytes and posts `UserEvent`s; it never touches terminal state.
+Single UI thread owns `App`, `Renderer`, all `Pane`s and `Tab`s. Each pane has its own `Terminal` + `Pty` and a reader thread; threads only read bytes and post `UserEvent`s carrying `PaneId`; they never touch terminal state.
 
 ## Modules and boundaries
 
@@ -43,13 +47,14 @@ Single UI thread owns `App`, `Renderer`, `Terminal`. The PTY reader thread only 
 |---|---|
 | `main.rs` | Load config, collect CLI shell override (`std::env::args().skip(1)`), run winit event loop. |
 | `config.rs` | `Config` (serde, defaults, template at `%APPDATA%\sertty\config.toml`), `Palette`, `THEMES`, `mix`, `theme_index`, `palette`. No UI/GPU types. |
-| `pty.rs` | `UserEvent` enum, `Pty` (spawn/resize/write/kill), `shell_command` resolution, `working_dir`, reader thread. Knows nothing about rendering. |
-| `terminal.rs` | `EventProxy` (`EventListener` → `UserEvent::Term`), `Terminal` wrapper (`Term<EventProxy>` + `Processor`), `resolve_color`, `resolve_named`, `resolve_osc_color`. Owns color resolution rules. |
+| `layout.rs` | Pure geometry/tree types: `PaneId`, `Rect`, `SplitAxis`, `PaneNode` (`split_leaf`, `without_leaf`, `leaves`), `split_rect`, `layout_tree` → `PaneRect`/dividers, `neighbor` focus movement, `ChromeLayout` tab strip geometry + hit zones, `truncate_title`. Unit tested. |
+| `pty.rs` | `UserEvent` enum (`PtyOutput(PaneId, bytes)`, `PtyClosed(PaneId)`, `Term(PaneId, Event)`), `Pty` (spawn/resize/write/kill), `shell_command` resolution, `working_dir`, reader thread. Knows nothing about rendering. |
+| `terminal.rs` | `EventProxy { proxy, pane_id }` (`EventListener` → `UserEvent::Term(pane_id, event)`), `Terminal` wrapper (`Term<EventProxy>` + `Processor`), `resolve_color`, `resolve_named`, `resolve_osc_color`. Owns color resolution rules. |
 | `input.rs` | Pure functions: `encode_key(KeyEvent, ModifiersState, KeyModes)`, `mouse_report`, `mouse_modifier_bits`, `paste_bytes`. Unit tested. |
-| `renderer.rs` | `Renderer` (wgpu device/surface/pipeline + glyphon atlas/renderer), `measure`, `resolve_family`, scene building (`build_scene`), row/segment buffer cache, quad shader. Reads `&Term` only. |
-| `app.rs` | `App` state machine: window lifecycle, relayout, shortcuts, selection, mouse, wheel, clipboard, terminal event handling, cursor blink timer. Calls into the modules above; no raw wgpu calls. |
+| `renderer.rs` | `Renderer` (wgpu device/surface/pipeline + glyphon atlas/renderer), `measure`, `resolve_family`, `render(&ChromeFrame, &[PaneFrame])`, per-pane scene building (`build_scene`), `PaneCache` per `PaneId` of row/segment buffers, chrome quads/labels, quad shader. Reads `&Term` only. |
+| `app.rs` | `App` state machine: window lifecycle, tabs (`Vec<Tab>`) + panes (`HashMap<PaneId, Pane>`), relayout of all tabs, tab strip clicks, shortcuts, selection, mouse, wheel, clipboard, terminal event routing by `PaneId`, cursor blink timer. Calls into the modules above; no raw wgpu calls. |
 
-Layering: `app` → `terminal`, `input`, `pty`, `renderer`. Lower layers never call back into `app` except through `EventLoopProxy` user events.
+Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower layers never call back into `app` except through `EventLoopProxy` user events.
 
 ## Key invariants and design decisions
 
@@ -60,7 +65,20 @@ Layering: `app` → `terminal`, `input`, `pty`, `renderer`. Lower layers never c
 - ASCII cells are grouped into segments (`SegmentSpec { col, runs }`) starting at their column; base monospace advances stay aligned.
 - Every non-ASCII cell is isolated into its own segment placed at `col * cell_w`.
 - `Buffer` per segment in `CachedRow`; `sync_rows` reshapes only changed segments or moved columns.
+- Caches are per pane (`Renderer::pane_cache: HashMap<PaneId, PaneCache>`), pruned to visible panes each frame.
 - Do not merge non-ASCII cells back into shared segments without solving advance drift.
+
+### Tabs and panes
+
+- `Tab { root: PaneNode, active: PaneId }` holds a binary split tree of panes; `Pane` holds `Terminal`, `Pty`, `cols`, `rows`, `title`.
+- Splits are equal (`ratio: 0.5`) with `SplitAxis::LeftRight` (split right) or `TopBottom` (split down); `split_rect` reserves a `1px * scale` divider.
+- `relayout` computes layouts for every tab (including hidden ones), derives cols/rows from each pane rect minus padding, and resizes terminal + PTY only when grid size changes.
+- `close_pane` removes the leaf via `PaneNode::without_leaf` (collapses single-child splits); if leaf was active, active becomes `first_leaf` of remaining tree. Empty tab is removed; empty tab list exits the app.
+- Closing a tab removes all its panes and drops their PTYs. Dropping a pane kills its child; late `PtyClosed`/`Term` events for removed `PaneId`s are ignored.
+- Pane titles come from `Event::Title(pane_id, title)` (empty → `sertty`); tab label shows the tab's active pane title; window title shows the active tab's title.
+- Tab strip geometry is `ChromeLayout::compute` shared by renderer and hit testing; tabs shrink equally to fit beside the `+` button, labels truncate with `…`.
+- Clicking a pane focuses it; selection state (`selection_pane`) and mouse-report state (`report_pane`) remember their pane across drag/release.
+- Focus movement (`Alt+Arrows`) uses `layout::neighbor`: candidates must sit beyond the corresponding edge, tie-broken by center alignment.
 
 ### Colors
 
@@ -74,16 +92,17 @@ Layering: `app` → `terminal`, `input`, `pty`, `renderer`. Lower layers never c
 
 ### Coordinates
 
-- Everything in the renderer is physical pixels. `scale_factor` multiplies font size and padding in `App::relayout`.
+- Everything in the renderer is physical pixels. `scale_factor` multiplies font size, padding and tab bar height in `App::recompute_metrics`.
 - Terminal grid points are absolute: visible row `r` ↔ `Line(r as i32 - display_offset)`.
+- Each pane has an outer `Rect`; cell origin is `rect.x + padding_x`, `rect.y + padding_y` (`FrameInfo.origin_x/y` + padding). Tab bar occupies `0..tab_bar_height` above the content area.
 - Cursor point from `renderable_content()` is compared with cell `Point` in grid coordinates.
-- Mouse cell hit: `col = floor((x - pad_x) / cell_w)`, clamped; selection side `Left` if fractional x < 0.5 else `Right`.
+- Mouse cell hit: `col = floor((x - (rect.x + pad_x)) / cell_w)`, clamped to pane cols/rows; selection side `Left` if fractional x < 0.5 else `Right`.
 - `SelectionRange::contains(point)` decides selection highlight; `Term::selection_to_string()` produces copy text (`\n` → `\r\n` on Windows clipboard).
 
 ### PTY and shells
 
-- Reader thread sends `UserEvent::PtyOutput` up to 64 KiB; EOF sends `UserEvent::PtyClosed` which exits the event loop.
-- `Pty::write` ignores errors (dead shell closes window on EOF).
+- One PTY per pane; reader thread sends `UserEvent::PtyOutput(pane_id, bytes)` up to 64 KiB; EOF sends `UserEvent::PtyClosed(pane_id)` which closes that pane (or exits when it was the last one).
+- `Pty::write` ignores errors (dead shell closes its pane on EOF).
 - Shell resolution order in `pty.rs`:
   1. CLI override: first arg = program, rest = args (`sertty cmd` → `cmd.exe`).
   2. `config.shell` (+ `shell_args`, else `-NoLogo` only for pwsh/powershell).
@@ -94,19 +113,21 @@ Layering: `app` → `terminal`, `input`, `pty`, `renderer`. Lower layers never c
 ### Input encoding
 
 - `encode_key`: named keys first (arrows/home/end tie to `APP_CURSOR` mode, tilde keys, F1–F12, Enter honors `LINE_FEED_NEW_LINE`, Ctrl+Backspace=0x08), then Ctrl+char → C0 byte, Alt as ESC prefix (AltGr = ctrl+alt is passed through as text), else `KeyEvent.text` (layout/dead-key aware).
-- App shortcuts are handled in `App::handle_key` before `encode_key`: Ctrl+Shift+C/V/T, zoom, Shift+Insert, Ctrl+Insert, Alt+F4 (in `window_event`), F11, Shift+PageUp/PageDown.
-- Typing scrolls to bottom and clears selection.
+- App shortcuts are handled in `App::handle_key` before `encode_key`: Ctrl+Shift+T (new tab), Ctrl+Shift+W (close pane/tab), Ctrl+Shift+D/E (split right/down), Ctrl+Tab / Ctrl+Shift+Tab (switch tab), Alt+Arrows (focus pane when split), Ctrl+Shift+C/V (copy/paste), Ctrl+Shift+F (theme), Ctrl+Shift+=/-/0 (zoom), Shift+Insert, Ctrl+Insert, Alt+F4 (in `window_event`), F11, Shift+PageUp/PageDown. `handle_key` returns `true` when the app should exit (last pane closed).
+- Typing goes only to the active pane; it scrolls that pane to bottom and clears its selection.
 - Mouse reporting: SGR (`\x1b[<b;x;yM/m`) when `SGR_MOUSE`, else X10 (`\x1b[M` + 32-offset, 1-based). Shift bypasses reporting for local selection/scroll. Wheel reports 64/65 when app captures mouse, else alternate-scroll arrows in alt screen, else `Scroll::Delta(±3)`.
 - Bracketed paste wraps normalized text in `ESC[200~ ... ESC[201~`.
 
 ### Rendering pipeline
 
 - Quad pipeline: one vertex buffer of 6 vertices per rectangle (pixel coordinates), uniform resolution in vertex shader; sRGB→linear conversion done in shader when surface format is sRGB so both quads and glyphon colors match.
-- Full-window background quad is drawn first; wgpu clear is black.
+- Full-window background quad is drawn first, then chrome quads (tab bar, active tab, accent underline), pane scenes, pane dividers; wgpu clear is black.
 - Text pass uses `glyphon::TextRenderer` in the same render pass after quads. Glyphs are prepared before `get_current_texture()`; retry paths return without presenting.
-- `FrameInfo` is the only input to `Renderer`: palette, cols/rows, metrics, padding, family, cursor visibility/focus.
-- Font metrics: `Renderer::measure` shapes ten `M`s with `Metrics::new(font_size, cell_h)`; `cell_w = line_w / 10`; `cell_h = round(font_size * line_height)`.
-- Row cache resets when font family/size/cell height changes (`MetricsKey`).
+- `Renderer::render(&ChromeFrame, &[PaneFrame])`: `ChromeFrame` holds tab layout, labels, dividers, palette, tab font size/char width; `PaneFrame` holds `pane_id`, `&Term`, and `FrameInfo` (palette, cols/rows, metrics, padding, origin, family, cursor/focus).
+- Chrome labels/close marks/`+` are shaped into temporary `Buffer`s each frame; pane row buffers stay cached per `PaneId`.
+- Only the active pane gets a visible cursor (`cursor_visible = is_active && App::cursor_visible()`); inactive panes render with `focused=false` and no cursor. When the window is unfocused the active pane draws a hollow block cursor.
+- Font metrics: `Renderer::measure` shapes ten `M`s with `Metrics::new(font_size, cell_h)`; `cell_w = line_w / 10`; `cell_h = round(font_size * line_height)`. Tab label font is `font_size * TAB_FONT_SCALE`, `char_w` scales `cell_w` by the same ratio.
+- Per-pane row cache resets when font family/size/cell height changes (`MetricsKey`).
 
 ### Config
 

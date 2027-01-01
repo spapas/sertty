@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,8 +18,12 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::config::{Config, Palette, THEMES, palette, theme_index};
 use crate::input::{self, KeyModes, mouse_modifier_bits};
+use crate::layout::{
+    ChromeLayout, DIVIDER_WIDTH, Direction, PaneId, PaneNode, PaneRect, Rect, SplitAxis,
+    TAB_BAR_HEIGHT, TAB_FONT_SCALE, layout_tree, neighbor, split_rect,
+};
 use crate::pty::{Pty, UserEvent};
-use crate::renderer::{FrameInfo, LayoutMetrics, Renderer};
+use crate::renderer::{ChromeFrame, ChromeTab, FrameInfo, LayoutMetrics, PaneFrame, Renderer};
 use crate::terminal::{Terminal, resolve_osc_color};
 
 const DEFAULT_TITLE: &str = "sertty";
@@ -32,16 +37,31 @@ const FONT_SIZE_MAX: f32 = 48.0;
 const FOCUS_IN: &[u8] = b"\x1b[I";
 const FOCUS_OUT: &[u8] = b"\x1b[O";
 
+struct Pane {
+    terminal: Terminal,
+    pty: Option<Pty>,
+    cols: usize,
+    rows: usize,
+    title: String,
+}
+
+struct Tab {
+    root: PaneNode,
+    active: PaneId,
+}
+
 /// Selection and mouse-reporting state.
 #[derive(Default)]
 struct MouseState {
     cursor_pos: (f64, f64),
     button_down: Option<MouseButton>,
     selecting: bool,
+    selection_pane: Option<PaneId>,
+    report_pane: Option<PaneId>,
     last_click_time: Option<Instant>,
     last_click_pos: (f64, f64),
     click_count: u8,
-    last_reported_cell: Option<(usize, usize)>,
+    last_reported_cell: Option<(PaneId, usize, usize)>,
     text_cursor_set: bool,
 }
 
@@ -60,15 +80,17 @@ pub struct App {
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
-    terminal: Option<Terminal>,
-    pty: Option<Pty>,
+    panes: HashMap<PaneId, Pane>,
+    tabs: Vec<Tab>,
+    active_tab: usize,
+    next_id: PaneId,
     metrics: LayoutMetrics,
     font_family: String,
     font_size: f32,
-    cols: usize,
-    rows: usize,
     padding_x: f32,
     padding_y: f32,
+    scale: f32,
+    tab_bar_height: f32,
     modifiers: ModifiersState,
     focused: bool,
     blink_on: bool,
@@ -89,8 +111,10 @@ impl App {
             proxy,
             window: None,
             renderer: None,
-            terminal: None,
-            pty: None,
+            panes: HashMap::new(),
+            tabs: Vec::new(),
+            active_tab: 0,
+            next_id: 1,
             metrics: LayoutMetrics {
                 font_size: 14.0,
                 cell_w: 8.0,
@@ -98,10 +122,10 @@ impl App {
             },
             font_family,
             font_size,
-            cols: 80,
-            rows: 24,
             padding_x: 0.0,
             padding_y: 0.0,
+            scale: 1.0,
+            tab_bar_height: 0.0,
             modifiers: ModifiersState::empty(),
             focused: true,
             blink_on: true,
@@ -126,13 +150,25 @@ impl App {
         self.next_blink = Instant::now() + Duration::from_millis(CURSOR_BLINK_MS);
     }
 
+    fn active_pane_id(&self) -> Option<PaneId> {
+        self.tabs.get(self.active_tab).map(|tab| tab.active)
+    }
+
+    fn pane(&self, id: PaneId) -> Option<&Pane> {
+        self.panes.get(&id)
+    }
+
+    fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
+        self.panes.get_mut(&id)
+    }
+
     fn is_blinking(&self) -> bool {
         if !self.focused {
             return false;
         }
-        self.terminal
-            .as_ref()
-            .is_some_and(|t| t.term().cursor_style().blinking)
+        self.active_pane_id()
+            .and_then(|id| self.pane(id))
+            .is_some_and(|pane| pane.terminal.term().cursor_style().blinking)
     }
 
     fn cursor_visible(&self) -> bool {
@@ -143,67 +179,391 @@ impl App {
         }
     }
 
-    fn write_pty(&mut self, bytes: &[u8]) {
-        if let Some(pty) = self.pty.as_mut() {
+    fn tab_titles(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .map(|tab| {
+                self.pane(tab.active)
+                    .map(|pane| pane.title.trim().to_string())
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| DEFAULT_TITLE.to_string())
+            })
+            .collect()
+    }
+
+    fn update_window_title(&mut self) {
+        let title = self
+            .active_pane_id()
+            .and_then(|id| self.pane(id))
+            .map(|pane| pane.title.trim().to_string())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| DEFAULT_TITLE.to_string());
+        self.title = title;
+        if let Some(window) = &self.window {
+            window.set_title(&self.title);
+        }
+    }
+
+    fn write_pty(&mut self, pane_id: PaneId, bytes: &[u8]) {
+        if let Some(pty) = self.pane_mut(pane_id).and_then(|pane| pane.pty.as_mut()) {
             pty.write(bytes);
         }
     }
 
-    fn scroll(&mut self, scroll: Scroll) {
-        if let Some(terminal) = self.terminal.as_mut() {
-            terminal.scroll(scroll);
+    fn scroll_pane(&mut self, pane_id: PaneId, scroll: Scroll) {
+        if let Some(pane) = self.pane_mut(pane_id) {
+            pane.terminal.scroll(scroll);
         }
         self.request_redraw();
     }
 
-    fn scroll_to_bottom(&mut self) {
-        if let Some(terminal) = self.terminal.as_mut() {
-            if terminal.term().grid().display_offset() > 0 {
-                terminal.scroll(Scroll::Bottom);
+    fn scroll_active(&mut self, scroll: Scroll) {
+        if let Some(id) = self.active_pane_id() {
+            self.scroll_pane(id, scroll);
+        }
+    }
+
+    fn scroll_to_bottom(&mut self, pane_id: PaneId) {
+        if let Some(pane) = self.pane_mut(pane_id) {
+            if pane.terminal.term().grid().display_offset() > 0 {
+                pane.terminal.scroll(Scroll::Bottom);
             }
         }
     }
 
-    /// Recompute cell metrics after a font/window change and resize terminal + PTY.
-    fn relayout(&mut self) {
+    fn content_rect(&self) -> Rect {
+        let Some(window) = &self.window else {
+            return Rect::new(0.0, 0.0, 0.0, 0.0);
+        };
+        let size = window.inner_size();
+        let w = size.width as f32;
+        let h = size.height as f32;
+        Rect::new(
+            0.0,
+            self.tab_bar_height,
+            w,
+            (h - self.tab_bar_height).max(0.0),
+        )
+    }
+
+    fn divider_width(&self) -> f32 {
+        (DIVIDER_WIDTH * self.scale).max(1.0)
+    }
+
+    fn pane_layouts(&self, tab_index: usize) -> (Vec<PaneRect>, Vec<Rect>) {
+        let mut panes = Vec::new();
+        let mut dividers = Vec::new();
+        let bounds = self.content_rect();
+        if let Some(tab) = self.tabs.get(tab_index) {
+            if bounds.w > 0.0 && bounds.h > 0.0 {
+                layout_tree(
+                    &tab.root,
+                    bounds,
+                    self.divider_width(),
+                    &mut panes,
+                    &mut dividers,
+                );
+            }
+        }
+        (panes, dividers)
+    }
+
+    fn active_layout(&self) -> (Vec<PaneRect>, Vec<Rect>) {
+        self.pane_layouts(self.active_tab)
+    }
+
+    fn active_layout_pane(&self, pane_id: PaneId) -> Option<(PaneId, Rect)> {
+        self.active_layout()
+            .0
+            .into_iter()
+            .find(|pane| pane.id == pane_id)
+            .map(|pane| (pane.id, pane.rect))
+    }
+
+    fn chrome_layout(&self, titles: &[String]) -> ChromeLayout {
+        let (width, height) = match &self.window {
+            Some(window) => {
+                let size = window.inner_size();
+                (size.width as f32, size.height as f32)
+            }
+            None => (0.0, 0.0),
+        };
+        let tab_font_size = (self.metrics.font_size * TAB_FONT_SCALE).max(8.0);
+        let char_w = self.metrics.cell_w * (tab_font_size / self.metrics.font_size.max(1.0));
+        ChromeLayout::compute(width, height, titles, self.active_tab, self.scale, char_w)
+    }
+
+    /// Recompute font metrics, padding and tab bar height for the current scale.
+    fn recompute_metrics(&mut self) {
         let Some(window) = self.window.clone() else {
             return;
         };
         let scale = window.scale_factor() as f32;
+        self.scale = scale;
         let physical_font = self.font_size * scale;
-
-        // Measure with the current renderer, then release the borrow before touching state.
-        let metrics = match self.renderer.as_mut() {
-            Some(renderer) => {
-                renderer.measure(&self.font_family, physical_font, self.config.line_height)
-            }
-            None => return,
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
         };
-        self.metrics = metrics;
+        self.metrics = renderer.measure(&self.font_family, physical_font, self.config.line_height);
         self.padding_x = self.config.padding * scale;
         self.padding_y = self.config.padding * scale;
+        self.tab_bar_height = (TAB_BAR_HEIGHT * scale).min(window.inner_size().height as f32);
+    }
 
-        let size = window.inner_size();
-        if size.width == 0 || size.height == 0 {
+    /// Compute every pane's grid size across all tabs and resize terminals + PTYs.
+    fn relayout(&mut self) {
+        self.recompute_metrics();
+        let bounds = self.content_rect();
+        if bounds.w <= 0.0 || bounds.h <= 0.0 {
             return;
         }
-        let cols = (((size.width as f32 - 2.0 * self.padding_x) / metrics.cell_w).floor() as isize)
-            .max(1) as usize;
-        let rows = (((size.height as f32 - 2.0 * self.padding_y) / metrics.cell_h).floor() as isize)
-            .max(1) as usize;
-        if cols == self.cols && rows == self.rows {
+
+        let mut sizes = Vec::new();
+        for tab_index in 0..self.tabs.len() {
+            let (layouts, _) = self.pane_layouts(tab_index);
+            for layout_pane in layouts {
+                let content_w = (layout_pane.rect.w - 2.0 * self.padding_x).max(1.0);
+                let content_h = (layout_pane.rect.h - 2.0 * self.padding_y).max(1.0);
+                let cols = ((content_w / self.metrics.cell_w).floor() as isize).max(1) as usize;
+                let rows = ((content_h / self.metrics.cell_h).floor() as isize).max(1) as usize;
+                let pixel_w = layout_pane.rect.w.min(u16::MAX as f32) as u16;
+                let pixel_h = layout_pane.rect.h.min(u16::MAX as f32) as u16;
+                sizes.push((layout_pane.id, cols, rows, pixel_w, pixel_h));
+            }
+        }
+
+        for (pane_id, cols, rows, pixel_w, pixel_h) in sizes {
+            let Some(pane) = self.panes.get_mut(&pane_id) else {
+                continue;
+            };
+            if pane.cols == cols && pane.rows == rows {
+                continue;
+            }
+            pane.cols = cols;
+            pane.rows = rows;
+            pane.terminal.resize(cols, rows);
+            if let Some(pty) = pane.pty.as_ref() {
+                pty.resize(rows, cols, pixel_w, pixel_h);
+            }
+        }
+    }
+
+    fn spawn_pane_in_rect(&mut self, rect: Rect) -> Option<PaneId> {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let content_w = (rect.w - 2.0 * self.padding_x).max(1.0);
+        let content_h = (rect.h - 2.0 * self.padding_y).max(1.0);
+        let cols = ((content_w / self.metrics.cell_w).floor() as isize).max(1) as usize;
+        let rows = ((content_h / self.metrics.cell_h).floor() as isize).max(1) as usize;
+        let pixel_w = rect.w.min(u16::MAX as f32) as u16;
+        let pixel_h = rect.h.min(u16::MAX as f32) as u16;
+
+        let terminal = Terminal::new(
+            id,
+            cols,
+            rows,
+            self.config.scrollback,
+            self.config.cursor_blink,
+            self.proxy.clone(),
+        );
+        let shell_override = if self.shell.is_empty() {
+            None
+        } else {
+            Some(self.shell.as_slice())
+        };
+        let pty = match Pty::spawn(
+            id,
+            rows.min(u16::MAX as usize) as u16,
+            cols.min(u16::MAX as usize) as u16,
+            pixel_w,
+            pixel_h,
+            &self.config,
+            shell_override,
+            self.proxy.clone(),
+        ) {
+            Ok(pty) => Some(pty),
+            Err(err) => {
+                eprintln!("sertty: failed to start shell: {err:#}");
+                None
+            }
+        };
+
+        self.panes.insert(
+            id,
+            Pane {
+                terminal,
+                pty,
+                cols,
+                rows,
+                title: String::new(),
+            },
+        );
+        Some(id)
+    }
+
+    fn new_tab(&mut self) {
+        let rect = self.content_rect();
+        let Some(id) = self.spawn_pane_in_rect(rect) else {
+            return;
+        };
+        self.tabs.push(Tab {
+            root: PaneNode::leaf(id),
+            active: id,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.relayout();
+        self.reset_blink();
+        self.update_window_title();
+        self.request_redraw();
+    }
+
+    fn split_active(&mut self, axis: SplitAxis) {
+        let Some(tab_index) = self.tabs.get(self.active_tab).map(|_| self.active_tab) else {
+            return;
+        };
+        let active = self.tabs[tab_index].active;
+        let Some(rect) = self
+            .active_layout()
+            .0
+            .into_iter()
+            .find(|pane| pane.id == active)
+            .map(|pane| pane.rect)
+        else {
+            return;
+        };
+        let (_, second_rect, _) = split_rect(rect, axis, 0.5, self.divider_width());
+        let Some(new_id) = self.spawn_pane_in_rect(second_rect) else {
+            return;
+        };
+        let tab = &mut self.tabs[tab_index];
+        if tab.root.split_leaf(active, axis, new_id) {
+            tab.active = new_id;
+        } else {
+            self.panes.remove(&new_id);
             return;
         }
-        self.cols = cols;
-        self.rows = rows;
-        if let Some(terminal) = self.terminal.as_mut() {
-            terminal.resize(cols, rows);
+        self.relayout();
+        self.reset_blink();
+        self.update_window_title();
+        self.request_redraw();
+    }
+
+    /// Close one pane. Returns true when the last pane/tab was closed (exit app).
+    fn close_pane(&mut self, pane_id: PaneId) -> bool {
+        let Some(tab_index) = self.tabs.iter().position(|tab| tab.root.contains(pane_id)) else {
+            return false;
+        };
+
+        let tab = &mut self.tabs[tab_index];
+        let was_active_pane = tab.active == pane_id;
+        let root = PaneNode::take_root(&mut tab.root);
+        let (new_root, found) = match root.without_leaf(pane_id) {
+            Ok(new_root) => (new_root, true),
+            Err(old_root) => (Some(old_root), false),
+        };
+        if !found {
+            if let Some(old_root) = new_root {
+                tab.root = old_root;
+            }
+            return false;
         }
-        if let Some(pty) = self.pty.as_ref() {
-            let pw = size.width.min(u16::MAX as u32) as u16;
-            let ph = size.height.min(u16::MAX as u32) as u16;
-            pty.resize(rows, cols, pw, ph);
+        let tab_empty = new_root.is_none();
+        if let Some(new_root) = new_root {
+            if was_active_pane {
+                tab.active = new_root.first_leaf();
+            }
+            tab.root = new_root;
         }
+        self.panes.remove(&pane_id);
+
+        if tab_empty {
+            self.tabs.remove(tab_index);
+            if self.tabs.is_empty() {
+                return true;
+            }
+            if tab_index < self.active_tab {
+                self.active_tab -= 1;
+            } else if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            }
+        }
+
+        self.relayout();
+        self.reset_blink();
+        self.update_window_title();
+        self.request_redraw();
+        false
+    }
+
+    /// Close a whole tab. Returns true when it was the last tab (exit app).
+    fn close_tab(&mut self, index: usize) -> bool {
+        if index >= self.tabs.len() {
+            return false;
+        }
+        let leaves = self.tabs[index].root.leaves();
+        for pane_id in leaves {
+            self.panes.remove(&pane_id);
+        }
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            return true;
+        }
+        if index < self.active_tab {
+            self.active_tab -= 1;
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.relayout();
+        self.reset_blink();
+        self.update_window_title();
+        self.request_redraw();
+        false
+    }
+
+    fn close_active_pane(&mut self) -> bool {
+        match self.active_pane_id() {
+            Some(id) => self.close_pane(id),
+            None => false,
+        }
+    }
+
+    fn switch_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        self.active_tab = index;
+        self.reset_blink();
+        self.update_window_title();
+        self.request_redraw();
+    }
+
+    fn cycle_tab(&mut self, delta: isize) {
+        let count = self.tabs.len() as isize;
+        if count < 2 {
+            return;
+        }
+        let next = (self.active_tab as isize + delta).rem_euclid(count) as usize;
+        self.switch_tab(next);
+    }
+
+    fn focus_direction(&mut self, dir: Direction) {
+        let Some(active) = self.tabs.get(self.active_tab).map(|tab| tab.active) else {
+            return;
+        };
+        let panes = self.pane_layouts(self.active_tab).0;
+        let Some(next) = neighbor(&panes, active, dir) else {
+            return;
+        };
+        if active == next {
+            return;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.active = next;
+        }
+        self.reset_blink();
+        self.update_window_title();
+        self.request_redraw();
     }
 
     fn toggle_fullscreen(&self) {
@@ -237,53 +597,66 @@ impl App {
     }
 
     fn copy_selection(&mut self) {
-        let Some(terminal) = self.terminal.as_mut() else {
+        let Some(pane_id) = self.active_pane_id() else {
             return;
         };
-        let Some(text) = terminal.term().selection_to_string() else {
+        let Some(text) = self
+            .pane_mut(pane_id)
+            .and_then(|pane| pane.terminal.term().selection_to_string())
+        else {
             return;
         };
         let text = text.replace('\n', "\r\n");
         if let Ok(mut clipboard) = Clipboard::new() {
             let _ = clipboard.set_text(text);
         }
-        terminal.term_mut().selection = None;
+        if let Some(pane) = self.pane_mut(pane_id) {
+            pane.terminal.term_mut().selection = None;
+        }
         self.request_redraw();
     }
 
     fn paste_clipboard(&mut self) {
-        let Some(text) = Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok()) else {
+        let Some(text) = Clipboard::new()
+            .ok()
+            .and_then(|mut clipboard| clipboard.get_text().ok())
+        else {
             return;
         };
-        let bracketed = self
-            .terminal
-            .as_ref()
-            .is_some_and(|t| t.term().mode().contains(TermMode::BRACKETED_PASTE));
+        let Some(pane_id) = self.active_pane_id() else {
+            return;
+        };
+        let bracketed = self.pane(pane_id).is_some_and(|pane| {
+            pane.terminal
+                .term()
+                .mode()
+                .contains(TermMode::BRACKETED_PASTE)
+        });
         let bytes = input::paste_bytes(&text, bracketed);
-        self.scroll_to_bottom();
-        self.write_pty(&bytes);
+        self.scroll_to_bottom(pane_id);
+        self.write_pty(pane_id, &bytes);
         self.reset_blink();
         self.request_redraw();
     }
 
-    fn cell_at(&self, pos: (f64, f64)) -> Option<CellHit> {
-        let terminal = self.terminal.as_ref()?;
+    fn cell_at_in_pane(&self, pane_id: PaneId, rect: Rect, pos: (f64, f64)) -> Option<CellHit> {
+        let pane = self.pane(pane_id)?;
         let cw = self.metrics.cell_w;
         let ch = self.metrics.cell_h;
         if cw <= 0.0 || ch <= 0.0 {
             return None;
         }
-        let x = pos.0 as f32 - self.padding_x;
-        let y = pos.1 as f32 - self.padding_y;
+        let x = pos.0 as f32 - (rect.x + self.padding_x);
+        let y = pos.1 as f32 - (rect.y + self.padding_y);
         let raw_col = (x / cw).floor();
         let raw_row = (y / ch).floor();
         let frac = x / cw - raw_col;
-        let max_col = self.cols.max(1) as f32 - 1.0;
-        let max_row = self.rows.max(1) as f32 - 1.0;
+        let max_col = pane.cols.max(1) as f32 - 1.0;
+        let max_row = pane.rows.max(1) as f32 - 1.0;
         let col = raw_col.clamp(0.0, max_col) as usize;
         let row = raw_row.clamp(0.0, max_row) as usize;
         let side = if frac < 0.5 { Side::Left } else { Side::Right };
-        let display_offset = terminal.term().grid().display_offset() as i32;
+        let display_offset = pane.terminal.term().grid().display_offset() as i32;
         let point = Point::new(Line(row as i32 - display_offset), Column(col));
         Some(CellHit {
             col,
@@ -293,112 +666,194 @@ impl App {
         })
     }
 
-    fn terminal_mode(&self) -> TermMode {
-        self.terminal
-            .as_ref()
-            .map(|t| *t.term().mode())
-            .unwrap_or(TermMode::empty())
+    fn hit_pane(&self, pos: (f64, f64)) -> Option<(PaneId, Rect)> {
+        self.active_layout()
+            .0
+            .into_iter()
+            .find(|pane| pane.rect.contains(pos.0 as f32, pos.1 as f32))
+            .map(|pane| (pane.id, pane.rect))
     }
 
-    fn handle_key(&mut self, event: &KeyEvent) {
+    fn handle_key(&mut self, event: &KeyEvent) -> bool {
         let mods = self.modifiers;
         let ctrl = mods.control_key();
         let shift = mods.shift_key();
+        let alt = mods.alt_key();
+
+        if ctrl && matches!(&event.logical_key, Key::Named(NamedKey::Tab)) {
+            self.cycle_tab(if shift { -1 } else { 1 });
+            return false;
+        }
+
+        if ctrl && shift {
+            if let Key::Character(chars) = &event.logical_key {
+                let handled = match chars.to_ascii_lowercase().as_str() {
+                    "c" => {
+                        self.copy_selection();
+                        true
+                    }
+                    "v" => {
+                        self.paste_clipboard();
+                        true
+                    }
+                    "f" => {
+                        self.cycle_theme();
+                        true
+                    }
+                    "t" => {
+                        self.new_tab();
+                        true
+                    }
+                    "w" => return self.close_active_pane(),
+                    "d" => {
+                        self.split_active(SplitAxis::LeftRight);
+                        true
+                    }
+                    "e" => {
+                        self.split_active(SplitAxis::TopBottom);
+                        true
+                    }
+                    "=" | "+" => {
+                        self.zoom(1.0);
+                        true
+                    }
+                    "-" | "_" => {
+                        self.zoom(-1.0);
+                        true
+                    }
+                    "0" | ")" => {
+                        self.zoom(0.0);
+                        true
+                    }
+                    _ => false,
+                };
+                if handled {
+                    return false;
+                }
+            }
+        }
+
+        if alt && !ctrl && !shift {
+            let direction = match &event.logical_key {
+                Key::Named(NamedKey::ArrowLeft) => Some(Direction::Left),
+                Key::Named(NamedKey::ArrowRight) => Some(Direction::Right),
+                Key::Named(NamedKey::ArrowUp) => Some(Direction::Up),
+                Key::Named(NamedKey::ArrowDown) => Some(Direction::Down),
+                _ => None,
+            };
+            if let Some(dir) = direction {
+                let split = self
+                    .tabs
+                    .get(self.active_tab)
+                    .is_some_and(|tab| tab.root.leaves().len() > 1);
+                if split {
+                    self.focus_direction(dir);
+                    return false;
+                }
+            }
+        }
 
         match &event.logical_key {
             Key::Named(NamedKey::F11) => {
                 self.toggle_fullscreen();
-                return;
+                return false;
             }
             Key::Named(NamedKey::Insert) if shift => {
                 self.paste_clipboard();
-                return;
+                return false;
             }
             Key::Named(NamedKey::Insert) if ctrl => {
                 self.copy_selection();
-                return;
+                return false;
             }
             Key::Named(NamedKey::PageUp) if shift => {
-                self.scroll(Scroll::PageUp);
-                return;
+                self.scroll_active(Scroll::PageUp);
+                return false;
             }
             Key::Named(NamedKey::PageDown) if shift => {
-                self.scroll(Scroll::PageDown);
-                return;
-            }
-            Key::Character(chars) if ctrl && shift => {
-                let key = chars.to_ascii_lowercase();
-                match key.as_str() {
-                    "c" => {
-                        self.copy_selection();
-                        return;
-                    }
-                    "v" => {
-                        self.paste_clipboard();
-                        return;
-                    }
-                    "t" => {
-                        self.cycle_theme();
-                        return;
-                    }
-                    "=" | "+" => {
-                        self.zoom(1.0);
-                        return;
-                    }
-                    "-" | "_" => {
-                        self.zoom(-1.0);
-                        return;
-                    }
-                    "0" | ")" => {
-                        self.zoom(0.0);
-                        return;
-                    }
-                    _ => {}
-                }
+                self.scroll_active(Scroll::PageDown);
+                return false;
             }
             _ => {}
         }
 
+        let Some(pane_id) = self.active_pane_id() else {
+            return false;
+        };
         let bytes = {
-            let Some(terminal) = self.terminal.as_mut() else {
-                return;
+            let Some(pane) = self.pane_mut(pane_id) else {
+                return false;
             };
-            let mode = *terminal.term().mode();
+            let mode = *pane.terminal.term().mode();
             let modes = KeyModes {
                 app_cursor: mode.contains(TermMode::APP_CURSOR),
                 newline: mode.contains(TermMode::LINE_FEED_NEW_LINE),
             };
             let Some(bytes) = input::encode_key(event, mods, modes) else {
-                return;
+                return false;
             };
-            if terminal.term().grid().display_offset() > 0 {
-                terminal.scroll(Scroll::Bottom);
+            if pane.terminal.term().grid().display_offset() > 0 {
+                pane.terminal.scroll(Scroll::Bottom);
             }
+            pane.terminal.term_mut().selection = None;
             bytes
         };
-        if let Some(terminal) = self.terminal.as_mut() {
-            terminal.term_mut().selection = None;
-        }
         self.reset_blink();
-        self.write_pty(&bytes);
+        self.write_pty(pane_id, &bytes);
         self.request_redraw();
+        false
     }
 
-    fn handle_mouse_press(&mut self, button: MouseButton) {
+    fn handle_mouse_press(&mut self, button: MouseButton) -> bool {
         let pos = self.mouse.cursor_pos;
-        let Some(hit) = self.cell_at(pos) else { return };
-        let mode = self.terminal_mode();
+
+        // Tab strip first.
+        if pos.1 < self.tab_bar_height as f64 {
+            let titles = self.tab_titles();
+            let layout = self.chrome_layout(&titles);
+            let (x, y) = (pos.0 as f32, pos.1 as f32);
+            if let Some(index) = layout.close_at(x, y) {
+                return self.close_tab(index);
+            }
+            if layout.plus_hit(x, y) {
+                self.new_tab();
+                return false;
+            }
+            if let Some(index) = layout.tab_at(x, y) {
+                self.switch_tab(index);
+            }
+            return false;
+        }
+
+        let Some((pane_id, rect)) = self.hit_pane(pos) else {
+            return false;
+        };
+        if self.active_pane_id() != Some(pane_id) {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.active = pane_id;
+            }
+            self.reset_blink();
+            self.update_window_title();
+            self.request_redraw();
+        }
+        let Some(hit) = self.cell_at_in_pane(pane_id, rect, pos) else {
+            return false;
+        };
+
         let mods = self.modifiers;
+        let mode = self
+            .pane(pane_id)
+            .map(|pane| *pane.terminal.term().mode())
+            .unwrap_or(TermMode::empty());
         let reporting = mode.intersects(
             TermMode::MOUSE_REPORT_CLICK | TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION,
         );
-
         if reporting && !mods.shift_key() {
             let base = match button {
                 MouseButton::Left => 0,
                 MouseButton::Middle => 1,
                 MouseButton::Right => 2,
-                _ => return,
+                _ => return false,
             };
             let report = input::mouse_report(
                 base + mouse_modifier_bits(mods),
@@ -407,33 +862,32 @@ impl App {
                 true,
                 mode.contains(TermMode::SGR_MOUSE),
             );
-            self.write_pty(&report);
+            self.write_pty(pane_id, &report);
             self.mouse.button_down = Some(button);
             self.mouse.selecting = false;
-            self.mouse.last_reported_cell = Some((hit.col, hit.row));
+            self.mouse.selection_pane = None;
+            self.mouse.report_pane = Some(pane_id);
+            self.mouse.last_reported_cell = Some((pane_id, hit.col, hit.row));
             self.reset_blink();
-            return;
+            return false;
         }
 
         match button {
             MouseButton::Right => {
-                // Local right click: copy a selection, otherwise paste.
                 let has_selection = self
-                    .terminal
-                    .as_ref()
-                    .is_some_and(|t| t.term().selection_to_string().is_some());
+                    .pane(pane_id)
+                    .is_some_and(|pane| pane.terminal.term().selection_to_string().is_some());
                 if has_selection {
                     self.copy_selection();
                 } else {
                     self.paste_clipboard();
                 }
-                return;
+                return false;
             }
             MouseButton::Left => {}
-            _ => return,
+            _ => return false,
         }
 
-        // Count repeated clicks for word (2) and line (3) selection.
         let now = Instant::now();
         let repeated = self.mouse.last_click_time.is_some_and(|t| {
             now.duration_since(t) < Duration::from_millis(MULTI_CLICK_MS)
@@ -453,13 +907,16 @@ impl App {
             3 => SelectionType::Lines,
             _ => SelectionType::Simple,
         };
-        if let Some(terminal) = self.terminal.as_mut() {
-            terminal.term_mut().selection = Some(Selection::new(kind, hit.point, hit.side));
+        if let Some(pane) = self.pane_mut(pane_id) {
+            pane.terminal.term_mut().selection = Some(Selection::new(kind, hit.point, hit.side));
         }
         self.mouse.button_down = Some(button);
         self.mouse.selecting = true;
+        self.mouse.selection_pane = Some(pane_id);
+        self.mouse.report_pane = None;
         self.reset_blink();
         self.request_redraw();
+        false
     }
 
     fn handle_mouse_release(&mut self, button: MouseButton) {
@@ -471,61 +928,92 @@ impl App {
 
         if self.mouse.selecting {
             self.mouse.selecting = false;
-            // Drop zero-width selections created by a plain click.
-            if let Some(terminal) = self.terminal.as_mut() {
-                if terminal.term().selection_to_string().is_none() {
-                    terminal.term_mut().selection = None;
+            if let Some(pane_id) = self.mouse.selection_pane.take() {
+                if let Some(pane) = self.pane_mut(pane_id) {
+                    if pane.terminal.term().selection_to_string().is_none() {
+                        pane.terminal.term_mut().selection = None;
+                    }
                 }
             }
             self.request_redraw();
             return;
         }
 
-        let mode = self.terminal_mode();
-        if mode.intersects(
+        let Some(pane_id) = self.mouse.report_pane.take() else {
+            return;
+        };
+        let Some((_, rect)) = self.active_layout_pane(pane_id) else {
+            return;
+        };
+        let Some(hit) = self.cell_at_in_pane(pane_id, rect, self.mouse.cursor_pos) else {
+            return;
+        };
+        let mode = self
+            .pane(pane_id)
+            .map(|pane| *pane.terminal.term().mode())
+            .unwrap_or(TermMode::empty());
+        if !mode.intersects(
             TermMode::MOUSE_REPORT_CLICK | TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION,
         ) {
-            let Some(hit) = self.cell_at(self.mouse.cursor_pos) else {
-                return;
-            };
-            let base = match button {
-                MouseButton::Left => 0,
-                MouseButton::Middle => 1,
-                MouseButton::Right => 2,
-                _ => return,
-            };
-            let report = input::mouse_report(
-                base + mouse_modifier_bits(self.modifiers),
-                hit.col,
-                hit.row,
-                false,
-                mode.contains(TermMode::SGR_MOUSE),
-            );
-            self.write_pty(&report);
+            return;
         }
+        let base = match button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+            _ => return,
+        };
+        let report = input::mouse_report(
+            base + mouse_modifier_bits(self.modifiers),
+            hit.col,
+            hit.row,
+            false,
+            mode.contains(TermMode::SGR_MOUSE),
+        );
+        self.write_pty(pane_id, &report);
     }
 
     fn handle_cursor_moved(&mut self, pos: (f64, f64)) {
         self.mouse.cursor_pos = pos;
+        let over_bar = pos.1 < self.tab_bar_height as f64;
         if let Some(window) = &self.window {
-            if !self.mouse.text_cursor_set {
-                window.set_cursor(CursorIcon::Text);
-                self.mouse.text_cursor_set = true;
+            let want_text = !over_bar;
+            if want_text != self.mouse.text_cursor_set {
+                window.set_cursor(if want_text {
+                    CursorIcon::Text
+                } else {
+                    CursorIcon::Default
+                });
+                self.mouse.text_cursor_set = want_text;
             }
         }
 
-        let Some(hit) = self.cell_at(pos) else { return };
         if self.mouse.selecting && self.mouse.button_down == Some(MouseButton::Left) {
-            if let Some(terminal) = self.terminal.as_mut() {
-                if let Some(selection) = terminal.term_mut().selection.as_mut() {
-                    selection.update(hit.point, hit.side);
+            if let Some(pane_id) = self.mouse.selection_pane {
+                if let Some((_, rect)) = self.active_layout_pane(pane_id) {
+                    if let Some(hit) = self.cell_at_in_pane(pane_id, rect, pos) {
+                        if let Some(pane) = self.pane_mut(pane_id) {
+                            if let Some(selection) = pane.terminal.term_mut().selection.as_mut() {
+                                selection.update(hit.point, hit.side);
+                            }
+                        }
+                        self.request_redraw();
+                    }
                 }
             }
-            self.request_redraw();
             return;
         }
 
-        let mode = self.terminal_mode();
+        let Some((pane_id, rect)) = self.hit_pane(pos) else {
+            return;
+        };
+        let Some(hit) = self.cell_at_in_pane(pane_id, rect, pos) else {
+            return;
+        };
+        let Some(pane) = self.pane(pane_id) else {
+            return;
+        };
+        let mode = *pane.terminal.term().mode();
         let reporting = mode.intersects(
             TermMode::MOUSE_REPORT_CLICK | TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION,
         );
@@ -535,10 +1023,10 @@ impl App {
         if !reporting || !drag_reporting {
             return;
         }
-        if self.mouse.last_reported_cell == Some((hit.col, hit.row)) {
+        if self.mouse.last_reported_cell == Some((pane_id, hit.col, hit.row)) {
             return;
         }
-        self.mouse.last_reported_cell = Some((hit.col, hit.row));
+        self.mouse.last_reported_cell = Some((pane_id, hit.col, hit.row));
         let base = match self.mouse.button_down {
             Some(MouseButton::Left) => 0,
             Some(MouseButton::Middle) => 1,
@@ -553,7 +1041,7 @@ impl App {
             true,
             mode.contains(TermMode::SGR_MOUSE),
         );
-        self.write_pty(&report);
+        self.write_pty(pane_id, &report);
     }
 
     fn handle_wheel(&mut self, delta: MouseScrollDelta) {
@@ -569,20 +1057,31 @@ impl App {
         let steps = ((dy.abs() * WHEEL_LINES_PER_NOTCH).round() as i64).max(1) as i32;
         let up = dy > 0.0;
         let mods = self.modifiers;
-        let mode = self.terminal_mode();
+
+        let Some((pane_id, rect)) = self.hit_pane(self.mouse.cursor_pos).or_else(|| {
+            let id = self.active_pane_id()?;
+            let rect = self.active_layout_pane(id)?.1;
+            Some((id, rect))
+        }) else {
+            return;
+        };
+        let mode = self
+            .pane(pane_id)
+            .map(|pane| *pane.terminal.term().mode())
+            .unwrap_or(TermMode::empty());
         let reporting = mode.intersects(
             TermMode::MOUSE_REPORT_CLICK | TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION,
         );
 
         if reporting && !mods.shift_key() {
-            let Some(hit) = self.cell_at(self.mouse.cursor_pos) else {
+            let Some(hit) = self.cell_at_in_pane(pane_id, rect, self.mouse.cursor_pos) else {
                 return;
             };
             let code = (if up { 64 } else { 65 }) + mouse_modifier_bits(mods);
             let sgr = mode.contains(TermMode::SGR_MOUSE);
             for _ in 0..steps {
                 let report = input::mouse_report(code, hit.col, hit.row, true, sgr);
-                self.write_pty(&report);
+                self.write_pty(pane_id, &report);
             }
             return;
         }
@@ -599,33 +1098,35 @@ impl App {
                 (false, false) => b"\x1b[B",
             };
             for _ in 0..steps {
-                self.write_pty(seq);
+                self.write_pty(pane_id, seq);
             }
             return;
         }
 
-        self.scroll(Scroll::Delta(if up { steps } else { -steps }));
+        self.scroll_pane(pane_id, Scroll::Delta(if up { steps } else { -steps }));
     }
 
-    fn handle_term_event(&mut self, event: Event, event_loop: &ActiveEventLoop) {
+    fn handle_term_event(&mut self, pane_id: PaneId, event: Event, event_loop: &ActiveEventLoop) {
         match event {
             Event::Title(title) => {
-                self.title = if title.is_empty() {
-                    DEFAULT_TITLE.to_string()
-                } else {
-                    title
-                };
-                if let Some(window) = &self.window {
-                    window.set_title(&self.title);
+                if let Some(pane) = self.pane_mut(pane_id) {
+                    pane.title = title;
                 }
+                if self.active_pane_id() == Some(pane_id) {
+                    self.update_window_title();
+                }
+                self.request_redraw();
             }
             Event::ResetTitle => {
-                self.title = DEFAULT_TITLE.to_string();
-                if let Some(window) = &self.window {
-                    window.set_title(&self.title);
+                if let Some(pane) = self.pane_mut(pane_id) {
+                    pane.title.clear();
                 }
+                if self.active_pane_id() == Some(pane_id) {
+                    self.update_window_title();
+                }
+                self.request_redraw();
             }
-            Event::PtyWrite(text) => self.write_pty(text.as_bytes()),
+            Event::PtyWrite(text) => self.write_pty(pane_id, text.as_bytes()),
             Event::ClipboardStore(_, text) => {
                 if let Ok(mut clipboard) = Clipboard::new() {
                     let _ = clipboard.set_text(text);
@@ -634,68 +1135,117 @@ impl App {
             Event::ClipboardLoad(_, formatter) => {
                 let text = Clipboard::new()
                     .ok()
-                    .and_then(|mut cb| cb.get_text().ok())
+                    .and_then(|mut clipboard| clipboard.get_text().ok())
                     .unwrap_or_default();
                 let bytes = formatter(&text);
-                self.write_pty(bytes.as_bytes());
+                self.write_pty(pane_id, bytes.as_bytes());
             }
             Event::ColorRequest(index, formatter) => {
                 let bytes = {
-                    let Some(terminal) = self.terminal.as_ref() else {
+                    let Some(pane) = self.pane(pane_id) else {
                         return;
                     };
-                    let dynamic: Colors = *terminal.term().colors();
-                    let rgb = resolve_osc_color(index, &dynamic, self.palette());
-                    formatter(rgb)
+                    let dynamic: Colors = *pane.terminal.term().colors();
+                    formatter(resolve_osc_color(index, &dynamic, self.palette()))
                 };
-                self.write_pty(bytes.as_bytes());
+                self.write_pty(pane_id, bytes.as_bytes());
             }
             Event::TextAreaSizeRequest(formatter) => {
-                let size = WindowSize {
-                    num_lines: self.rows.min(u16::MAX as usize) as u16,
-                    num_cols: self.cols.min(u16::MAX as usize) as u16,
-                    cell_width: self.metrics.cell_w.round().max(1.0) as u16,
-                    cell_height: self.metrics.cell_h.round().max(1.0) as u16,
+                let bytes = {
+                    let Some(pane) = self.pane(pane_id) else {
+                        return;
+                    };
+                    let size = WindowSize {
+                        num_lines: pane.rows.min(u16::MAX as usize) as u16,
+                        num_cols: pane.cols.min(u16::MAX as usize) as u16,
+                        cell_width: self.metrics.cell_w.round().max(1.0) as u16,
+                        cell_height: self.metrics.cell_h.round().max(1.0) as u16,
+                    };
+                    formatter(size)
                 };
-                let bytes = formatter(size);
-                self.write_pty(bytes.as_bytes());
+                self.write_pty(pane_id, bytes.as_bytes());
             }
             Event::CursorBlinkingChange => {
-                self.reset_blink();
+                if self.active_pane_id() == Some(pane_id) {
+                    self.reset_blink();
+                }
                 self.request_redraw();
             }
             Event::Wakeup | Event::MouseCursorDirty | Event::Bell => self.request_redraw(),
-            Event::Exit | Event::ChildExit(_) => event_loop.exit(),
+            Event::Exit | Event::ChildExit(_) => {
+                if self.close_pane(pane_id) {
+                    event_loop.exit();
+                }
+            }
         }
     }
 
     fn render(&mut self) {
-        let focused = self.focused;
-        let cursor_visible = self.cursor_visible();
-        let cols = self.cols;
-        let rows = self.rows;
-        if cols == 0 || rows == 0 {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
             return;
         }
+        let titles = self.tab_titles();
+        let layout = self.chrome_layout(&titles);
+        let (pane_rects, dividers) = self.active_layout();
+        let active_id = self.active_pane_id();
+        let focused_window = self.focused;
+        let cursor_on = self.cursor_visible();
         let palette = self.palette();
+        let tab_font_size = (self.metrics.font_size * TAB_FONT_SCALE).max(8.0);
+        let char_w = self.metrics.cell_w * (tab_font_size / self.metrics.font_size.max(1.0));
+        let chrome_tabs: Vec<ChromeTab<'_>> = titles
+            .iter()
+            .enumerate()
+            .map(|(index, title)| ChromeTab {
+                title: title.as_str(),
+                active: index == self.active_tab,
+            })
+            .collect();
+
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        let Some(terminal) = self.terminal.as_ref() else {
-            return;
-        };
-        let info = FrameInfo {
+        let chrome = ChromeFrame {
+            layout: &layout,
+            tabs: &chrome_tabs,
+            dividers: &dividers,
             palette,
-            cols,
-            rows,
-            metrics: self.metrics,
-            padding_x: self.padding_x,
-            padding_y: self.padding_y,
             font_family: &self.font_family,
-            cursor_visible,
-            focused,
+            font_size: tab_font_size,
+            char_w,
         };
-        if let Err(err) = renderer.render(terminal.term(), &info) {
+
+        let mut pane_frames: Vec<PaneFrame<'_>> = Vec::with_capacity(pane_rects.len());
+        for layout_pane in &pane_rects {
+            let Some(pane) = self.panes.get(&layout_pane.id) else {
+                continue;
+            };
+            let is_active = Some(layout_pane.id) == active_id;
+            let info = FrameInfo {
+                palette,
+                cols: pane.cols,
+                rows: pane.rows,
+                metrics: self.metrics,
+                padding_x: self.padding_x,
+                padding_y: self.padding_y,
+                origin_x: layout_pane.rect.x,
+                origin_y: layout_pane.rect.y,
+                font_family: &self.font_family,
+                cursor_visible: is_active && cursor_on,
+                focused: is_active && focused_window,
+            };
+            pane_frames.push(PaneFrame {
+                pane_id: layout_pane.id,
+                term: pane.terminal.term(),
+                info,
+            });
+        }
+
+        if let Err(err) = renderer.render(&chrome, &pane_frames) {
             eprintln!("sertty: render error: {err:#}");
         }
     }
@@ -723,36 +1273,8 @@ impl ApplicationHandler<UserEvent> for App {
         self.font_family = renderer.resolve_family(&self.config.font_family);
         self.renderer = Some(renderer);
         self.window = Some(window.clone());
-        self.relayout();
-
-        let terminal = Terminal::new(
-            self.cols,
-            self.rows,
-            self.config.scrollback,
-            self.config.cursor_blink,
-            self.proxy.clone(),
-        );
-        self.terminal = Some(terminal);
-
-        let size = window.inner_size();
-        let pixel_w = size.width.min(u16::MAX as u32) as u16;
-        let pixel_h = size.height.min(u16::MAX as u32) as u16;
-        match Pty::spawn(
-            self.rows.min(u16::MAX as usize) as u16,
-            self.cols.min(u16::MAX as usize) as u16,
-            pixel_w,
-            pixel_h,
-            &self.config,
-            if self.shell.is_empty() {
-                None
-            } else {
-                Some(self.shell.as_slice())
-            },
-            self.proxy.clone(),
-        ) {
-            Ok(pty) => self.pty = Some(pty),
-            Err(err) => eprintln!("sertty: failed to start shell: {err:#}"),
-        }
+        self.recompute_metrics();
+        self.new_tab();
         window.request_redraw();
     }
 
@@ -778,12 +1300,13 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
                 self.reset_blink();
-                if self
-                    .terminal
-                    .as_ref()
-                    .is_some_and(|t| t.term().mode().contains(TermMode::FOCUS_IN_OUT))
-                {
-                    self.write_pty(if focused { FOCUS_IN } else { FOCUS_OUT });
+                if let Some(pane_id) = self.active_pane_id() {
+                    let wants_focus = self.pane(pane_id).is_some_and(|pane| {
+                        pane.terminal.term().mode().contains(TermMode::FOCUS_IN_OUT)
+                    });
+                    if wants_focus {
+                        self.write_pty(pane_id, if focused { FOCUS_IN } else { FOCUS_OUT });
+                    }
                 }
                 self.request_redraw();
             }
@@ -801,13 +1324,17 @@ impl ApplicationHandler<UserEvent> for App {
                     event_loop.exit();
                     return;
                 }
-                self.handle_key(&event);
+                if self.handle_key(&event) {
+                    event_loop.exit();
+                }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
-                self.scroll_to_bottom();
-                self.reset_blink();
-                self.write_pty(text.as_bytes());
-                self.request_redraw();
+                if let Some(pane_id) = self.active_pane_id() {
+                    self.scroll_to_bottom(pane_id);
+                    self.reset_blink();
+                    self.write_pty(pane_id, text.as_bytes());
+                    self.request_redraw();
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.handle_cursor_moved((position.x, position.y));
@@ -819,7 +1346,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => match state {
-                ElementState::Pressed => self.handle_mouse_press(button),
+                ElementState::Pressed => {
+                    if self.handle_mouse_press(button) {
+                        event_loop.exit();
+                    }
+                }
                 ElementState::Released => self.handle_mouse_release(button),
             },
             WindowEvent::MouseWheel { delta, .. } => self.handle_wheel(delta),
@@ -830,14 +1361,18 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::PtyOutput(bytes) => {
-                if let Some(terminal) = self.terminal.as_mut() {
-                    terminal.feed(&bytes);
+            UserEvent::PtyOutput(pane_id, bytes) => {
+                if let Some(pane) = self.pane_mut(pane_id) {
+                    pane.terminal.feed(&bytes);
                 }
                 self.request_redraw();
             }
-            UserEvent::PtyClosed => event_loop.exit(),
-            UserEvent::Term(event) => self.handle_term_event(event, event_loop),
+            UserEvent::PtyClosed(pane_id) => {
+                if self.panes.contains_key(&pane_id) && self.close_pane(pane_id) {
+                    event_loop.exit();
+                }
+            }
+            UserEvent::Term(pane_id, event) => self.handle_term_event(pane_id, event, event_loop),
         }
     }
 

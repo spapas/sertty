@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod input;
+mod layout;
 mod pty;
 mod renderer;
 mod terminal;

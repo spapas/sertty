@@ -5,6 +5,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
+### Added
+
+- Tabs: multiple sessions in one window, tab strip with titles, close buttons, active accent and `+` button.
+- Split panes: binary split tree with split right (`Ctrl+Shift+D`) and split down (`Ctrl+Shift+E`), resize on window resize.
+- Pane focus navigation with `Alt+Arrows`; click a pane to focus it; active pane gets input, selection and cursor.
+- Tab shortcuts: `Ctrl+Shift+T` new tab, `Ctrl+Shift+W` close pane/tab/window, `Ctrl+Tab` / `Ctrl+Shift+Tab` switch tabs.
+- Theme cycle moved to `Ctrl+Shift+F`.
+- Tab strip mouse interaction: click tab to switch, click `×` to close tab, click `+` to open tab.
+- Per-pane title tracking from OSC title sequences: tab label and window title follow the active pane.
+- Automatic pane close when its shell exits (last pane closes tab/window).
+- `layout.rs` with unit-tested split tree, pane geometry, directional neighbour lookup and tab strip layout.
+- Multi-pane renderer with per-pane buffer caches and GPU-drawn tab bar/dividers.
+
 ## [0.1.0] - 2027-01-01
 
 First public release.
@@ -26,5 +41,6 @@ First public release.
 - Config file at `%APPDATA%\sertty\config.toml` with auto-generated template and fallback defaults.
 - Unit tests for key encoding, mouse reports, paste normalization, indexed colors, and OSC color queries.
 
-[Unreleased]: https://github.com/spapas/sertty/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/spapas/sertty/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/spapas/sertty/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/spapas/sertty/releases/tag/v0.1.0

@@ -6,17 +6,19 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor,
 use winit::event_loop::EventLoopProxy;
 
 use crate::config::{Palette, mix};
+use crate::layout::PaneId;
 use crate::pty::UserEvent;
 
 /// Forwards terminal core events (title changes, clipboard, color queries) to the UI loop.
 #[derive(Clone)]
 pub struct EventProxy {
     proxy: EventLoopProxy<UserEvent>,
+    pane_id: PaneId,
 }
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
-        let _ = self.proxy.send_event(UserEvent::Term(event));
+        let _ = self.proxy.send_event(UserEvent::Term(self.pane_id, event));
     }
 }
 
@@ -48,6 +50,7 @@ pub struct Terminal {
 
 impl Terminal {
     pub fn new(
+        pane_id: PaneId,
         cols: usize,
         rows: usize,
         scrollback: usize,
@@ -63,7 +66,7 @@ impl Terminal {
             ..TermConfig::default()
         };
         let dims = Dims { cols, rows };
-        let term = Term::new(config, &dims, EventProxy { proxy });
+        let term = Term::new(config, &dims, EventProxy { proxy, pane_id });
         Self {
             term,
             processor: Processor::new(),

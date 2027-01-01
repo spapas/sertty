@@ -6,12 +6,13 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use winit::event_loop::EventLoopProxy;
 
 use crate::config::Config;
+use crate::layout::PaneId;
 
 /// Events delivered to the UI thread from PTY threads and the terminal core.
 pub enum UserEvent {
-    PtyOutput(Vec<u8>),
-    PtyClosed,
-    Term(alacritty_terminal::event::Event),
+    PtyOutput(PaneId, Vec<u8>),
+    PtyClosed(PaneId),
+    Term(PaneId, alacritty_terminal::event::Event),
 }
 
 pub struct Pty {
@@ -22,6 +23,7 @@ pub struct Pty {
 
 impl Pty {
     pub fn spawn(
+        pane_id: PaneId,
         rows: u16,
         cols: u16,
         pixel_width: u16,
@@ -66,7 +68,7 @@ impl Pty {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         if proxy
-                            .send_event(UserEvent::PtyOutput(buf[..n].to_vec()))
+                            .send_event(UserEvent::PtyOutput(pane_id, buf[..n].to_vec()))
                             .is_err()
                         {
                             return;
@@ -74,7 +76,7 @@ impl Pty {
                     }
                 }
             }
-            let _ = proxy.send_event(UserEvent::PtyClosed);
+            let _ = proxy.send_event(UserEvent::PtyClosed(pane_id));
         });
 
         Ok(Self {

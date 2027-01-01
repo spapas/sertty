@@ -1,10 +1,11 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::{Cell, Flags};
-use alacritty_terminal::vte::ansi::{CursorShape, NamedColor};
+use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Rgb};
 use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use glyphon::{
@@ -25,6 +26,7 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 use crate::config::{Palette, mix};
+use crate::layout::{ChromeLayout, PaneId, Rect, truncate_title};
 use crate::terminal::{EventProxy, resolve_color, resolve_named};
 
 const BG_OVERLAP: f32 = 0.5;
@@ -101,7 +103,7 @@ pub struct LayoutMetrics {
     pub cell_h: f32,
 }
 
-/// Everything the renderer needs for one frame.
+/// Everything the renderer needs for one pane.
 pub struct FrameInfo<'a> {
     pub palette: &'a Palette,
     pub cols: usize,
@@ -109,9 +111,32 @@ pub struct FrameInfo<'a> {
     pub metrics: LayoutMetrics,
     pub padding_x: f32,
     pub padding_y: f32,
+    pub origin_x: f32,
+    pub origin_y: f32,
     pub font_family: &'a str,
     pub cursor_visible: bool,
     pub focused: bool,
+}
+
+pub struct ChromeTab<'a> {
+    pub title: &'a str,
+    pub active: bool,
+}
+
+pub struct ChromeFrame<'a> {
+    pub layout: &'a ChromeLayout,
+    pub tabs: &'a [ChromeTab<'a>],
+    pub dividers: &'a [Rect],
+    pub palette: &'a Palette,
+    pub font_family: &'a str,
+    pub font_size: f32,
+    pub char_w: f32,
+}
+
+pub struct PaneFrame<'a> {
+    pub pane_id: PaneId,
+    pub term: &'a Term<EventProxy>,
+    pub info: FrameInfo<'a>,
 }
 
 #[repr(C)]
@@ -162,6 +187,12 @@ struct MetricsKey {
     cell_h: f32,
 }
 
+#[derive(Default)]
+struct PaneCache {
+    rows: Vec<CachedRow>,
+    metrics_key: Option<MetricsKey>,
+}
+
 pub struct Renderer {
     instance: Instance,
     device: wgpu::Device,
@@ -182,8 +213,7 @@ pub struct Renderer {
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: usize,
 
-    rows: Vec<CachedRow>,
-    metrics_key: Option<MetricsKey>,
+    pane_cache: HashMap<PaneId, PaneCache>,
 }
 
 impl Renderer {
@@ -245,8 +275,7 @@ impl Renderer {
             globals_buffer,
             vertex_buffer,
             vertex_capacity: MIN_VERTEX_CAPACITY,
-            rows: Vec::new(),
-            metrics_key: None,
+            pane_cache: HashMap::new(),
         })
     }
 
@@ -315,31 +344,12 @@ impl Renderer {
         }
     }
 
-    /// Shape text and collect quads for the current terminal state.
+    /// Shape all visible panes and chrome, collecting quads and preparing text.
     fn prepare_scene(
         &mut self,
-        term: &Term<EventProxy>,
-        info: &FrameInfo,
+        chrome: &ChromeFrame,
+        panes: &[PaneFrame],
     ) -> Result<Vec<QuadVertex>> {
-        // Rebuild cached row buffers when the font or metrics change.
-        let new_key = MetricsKey {
-            font_family: info.font_family.to_string(),
-            font_size: info.metrics.font_size,
-            cell_h: info.metrics.cell_h,
-        };
-        let metrics_changed = match &self.metrics_key {
-            Some(key) => {
-                key.font_family != new_key.font_family
-                    || key.font_size != new_key.font_size
-                    || key.cell_h != new_key.cell_h
-            }
-            None => true,
-        };
-        if metrics_changed {
-            self.rows.clear();
-            self.metrics_key = Some(new_key);
-        }
-
         let width = self.surface_config.width;
         let height = self.surface_config.height;
 
@@ -351,10 +361,30 @@ impl Renderer {
             0.0,
             width as f32,
             height as f32,
-            rgb_array(info.palette.background),
+            rgb_array(chrome.palette.background),
         );
-        let row_specs = build_scene(term, info, &mut quads);
-        self.sync_rows(&row_specs, info);
+        draw_chrome_quads(chrome, &mut quads);
+
+        let visible_ids: Vec<PaneId> = panes.iter().map(|pane| pane.pane_id).collect();
+        self.pane_cache.retain(|id, _| visible_ids.contains(id));
+
+        for pane in panes {
+            let specs = build_scene(pane.term, &pane.info, &mut quads);
+            let metrics = Metrics::new(pane.info.metrics.font_size, pane.info.metrics.cell_h);
+            let cache = self.pane_cache.entry(pane.pane_id).or_default();
+            sync_rows(cache, &mut self.font_system, &specs, &pane.info, metrics);
+        }
+
+        let divider_color = rgb_array(mix(
+            chrome.palette.background,
+            chrome.palette.foreground,
+            0.16,
+        ));
+        for line in chrome.dividers {
+            push_rect(&mut quads, line.x, line.y, line.w, line.h, divider_color);
+        }
+
+        let (chrome_buffers, chrome_positions) = build_chrome_text(&mut self.font_system, chrome);
 
         let bounds = TextBounds {
             left: 0,
@@ -362,27 +392,41 @@ impl Renderer {
             right: width as i32,
             bottom: height as i32,
         };
-        let default_color = to_glyphon_color(info.palette.foreground);
-
-        // Text areas borrow the cached buffers; build them after syncing rows.
-        let mut areas: Vec<TextArea<'_>> = Vec::with_capacity(info.rows * 2);
-        for (row_index, row) in self.rows.iter().enumerate().take(info.rows) {
-            let top = info.padding_y + row_index as f32 * info.metrics.cell_h;
-            for segment in &row.segments {
-                areas.push(TextArea {
-                    buffer: &segment.buffer,
-                    left: info.padding_x + segment.col as f32 * info.metrics.cell_w,
-                    top,
-                    scale: 1.0,
-                    bounds,
-                    default_color,
-                    custom_glyphs: &[],
-                });
+        let default_color = to_glyphon_color(chrome.palette.foreground);
+        let mut areas: Vec<TextArea<'_>> = Vec::new();
+        for pane in panes {
+            let cache = &self.pane_cache[&pane.pane_id];
+            let origin_x = pane.info.origin_x + pane.info.padding_x;
+            let origin_y = pane.info.origin_y + pane.info.padding_y;
+            for (row_index, row) in cache.rows.iter().enumerate().take(pane.info.rows) {
+                let top = origin_y + row_index as f32 * pane.info.metrics.cell_h;
+                for segment in &row.segments {
+                    areas.push(TextArea {
+                        buffer: &segment.buffer,
+                        left: origin_x + segment.col as f32 * pane.info.metrics.cell_w,
+                        top,
+                        scale: 1.0,
+                        bounds,
+                        default_color,
+                        custom_glyphs: &[],
+                    });
+                }
             }
         }
+        for (buffer, (left, top)) in chrome_buffers.iter().zip(chrome_positions.iter()) {
+            areas.push(TextArea {
+                buffer,
+                left: *left,
+                top: *top,
+                scale: 1.0,
+                bounds,
+                default_color,
+                custom_glyphs: &[],
+            });
+        }
 
-        let resolution = Resolution { width, height };
-        self.viewport.update(&self.queue, resolution);
+        self.viewport
+            .update(&self.queue, Resolution { width, height });
         self.text_renderer
             .prepare(
                 &self.device,
@@ -398,9 +442,9 @@ impl Renderer {
         Ok(quads)
     }
 
-    /// Render into the window surface.
-    pub fn render(&mut self, term: &Term<EventProxy>, info: &FrameInfo) -> Result<()> {
-        let quads = self.prepare_scene(term, info)?;
+    /// Render all visible panes and the tab strip into the window surface.
+    pub fn render(&mut self, chrome: &ChromeFrame, panes: &[PaneFrame]) -> Result<()> {
+        let quads = self.prepare_scene(chrome, panes)?;
         let width = self.surface_config.width;
         let height = self.surface_config.height;
 
@@ -505,73 +549,207 @@ impl Renderer {
         });
         self.vertex_capacity = capacity;
     }
+}
 
-    /// Re-shape only the row segments whose text or column changed.
-    fn sync_rows(&mut self, row_specs: &[Vec<SegmentSpec>], info: &FrameInfo) {
-        let metrics = Metrics::new(info.metrics.font_size, info.metrics.cell_h);
-        while self.rows.len() < info.rows {
-            self.rows.push(CachedRow {
-                segments: Vec::new(),
-            });
+/// Re-shape only the row segments whose text or column changed.
+fn sync_rows(
+    cache: &mut PaneCache,
+    font_system: &mut FontSystem,
+    row_specs: &[Vec<SegmentSpec>],
+    info: &FrameInfo,
+    metrics: Metrics,
+) {
+    let new_key = MetricsKey {
+        font_family: info.font_family.to_string(),
+        font_size: info.metrics.font_size,
+        cell_h: info.metrics.cell_h,
+    };
+    let metrics_changed = match &cache.metrics_key {
+        Some(key) => {
+            key.font_family != new_key.font_family
+                || key.font_size != new_key.font_size
+                || key.cell_h != new_key.cell_h
         }
-        self.rows.truncate(info.rows);
+        None => true,
+    };
+    if metrics_changed {
+        cache.rows.clear();
+        cache.metrics_key = Some(new_key);
+    }
 
-        for (row, specs) in self.rows.iter_mut().zip(row_specs.iter()) {
-            if row.segments.len() > specs.len() {
-                row.segments.truncate(specs.len());
-            }
+    while cache.rows.len() < info.rows {
+        cache.rows.push(CachedRow {
+            segments: Vec::new(),
+        });
+    }
+    cache.rows.truncate(info.rows);
 
-            for (index, spec) in specs.iter().enumerate() {
-                if index >= row.segments.len() {
-                    let mut buffer = Buffer::new(&mut self.font_system, metrics);
-                    buffer.set_wrap(glyphon::Wrap::None);
-                    buffer.set_size(None, None);
-                    row.segments.push(CachedSegment {
-                        col: spec.col,
-                        runs: spec.runs.clone(),
-                        buffer,
-                    });
-                } else if row.segments[index].col == spec.col
-                    && row.segments[index].runs == spec.runs
-                {
-                    continue;
-                } else {
-                    let segment = &mut row.segments[index];
-                    segment.col = spec.col;
-                    segment.runs = spec.runs.clone();
-                }
+    for (row, specs) in cache.rows.iter_mut().zip(row_specs.iter()) {
+        if row.segments.len() > specs.len() {
+            row.segments.truncate(specs.len());
+        }
 
+        for (index, spec) in specs.iter().enumerate() {
+            if index >= row.segments.len() {
+                let mut buffer = Buffer::new(font_system, metrics);
+                buffer.set_wrap(glyphon::Wrap::None);
+                buffer.set_size(None, None);
+                row.segments.push(CachedSegment {
+                    col: spec.col,
+                    runs: spec.runs.clone(),
+                    buffer,
+                });
+            } else if row.segments[index].col == spec.col && row.segments[index].runs == spec.runs {
+                continue;
+            } else {
                 let segment = &mut row.segments[index];
-                let spans: Vec<(&str, Attrs)> = segment
-                    .runs
-                    .iter()
-                    .map(|run| {
-                        let attrs = Attrs::new()
-                            .family(Family::Name(info.font_family))
-                            .weight(if run.bold {
-                                Weight::BOLD
-                            } else {
-                                Weight::NORMAL
-                            })
-                            .style(if run.italic {
-                                Style::Italic
-                            } else {
-                                Style::Normal
-                            })
-                            .color(Color::rgb(run.color[0], run.color[1], run.color[2]));
-                        (run.text.as_str(), attrs)
-                    })
-                    .collect();
-                let default_attrs = Attrs::new().family(Family::Name(info.font_family));
-                segment
-                    .buffer
-                    .set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
-                segment
-                    .buffer
-                    .shape_until_scroll(&mut self.font_system, false);
+                segment.col = spec.col;
+                segment.runs = spec.runs.clone();
             }
+
+            let segment = &mut row.segments[index];
+            let spans: Vec<(&str, Attrs)> = segment
+                .runs
+                .iter()
+                .map(|run| {
+                    let attrs = Attrs::new()
+                        .family(Family::Name(info.font_family))
+                        .weight(if run.bold {
+                            Weight::BOLD
+                        } else {
+                            Weight::NORMAL
+                        })
+                        .style(if run.italic {
+                            Style::Italic
+                        } else {
+                            Style::Normal
+                        })
+                        .color(Color::rgb(run.color[0], run.color[1], run.color[2]));
+                    (run.text.as_str(), attrs)
+                })
+                .collect();
+            let default_attrs = Attrs::new().family(Family::Name(info.font_family));
+            segment
+                .buffer
+                .set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
+            segment.buffer.shape_until_scroll(font_system, false);
         }
     }
+}
+
+fn draw_chrome_quads(chrome: &ChromeFrame, quads: &mut Vec<QuadVertex>) {
+    let palette = chrome.palette;
+    let layout = chrome.layout;
+    let bar_color = rgb_array(mix(palette.background, palette.foreground, 0.06));
+    let bg = rgb_array(palette.background);
+    let accent = rgb_array(palette.ansi[4]);
+    let bar = layout.bar;
+    push_rect(quads, bar.x, bar.y, bar.w, bar.h, bar_color);
+
+    for (index, slot) in layout.tabs.iter().enumerate() {
+        if index != layout.active {
+            continue;
+        }
+        push_rect(
+            quads,
+            slot.rect.x,
+            slot.rect.y,
+            slot.rect.w,
+            slot.rect.h,
+            bg,
+        );
+        let line_h = (2.0 * layout.scale).max(1.0);
+        push_rect(
+            quads,
+            slot.rect.x,
+            slot.rect.bottom() - line_h,
+            slot.rect.w,
+            line_h,
+            accent,
+        );
+    }
+}
+
+fn build_chrome_text(
+    font_system: &mut FontSystem,
+    chrome: &ChromeFrame,
+) -> (Vec<Buffer>, Vec<(f32, f32)>) {
+    let layout = chrome.layout;
+    let palette = chrome.palette;
+    let font_size = chrome.font_size.max(8.0);
+    let line_height = (font_size * 1.25).round();
+    let metrics = Metrics::new(font_size, line_height);
+    let bar = layout.bar;
+    let top = bar.y + ((bar.h - line_height) * 0.5).max(0.0);
+    let tab_bg = mix(palette.background, palette.foreground, 0.06);
+    let dim = mix(tab_bg, palette.foreground, 0.62);
+    let close_dim = mix(tab_bg, palette.foreground, 0.45);
+    let mut buffers = Vec::new();
+    let mut positions = Vec::new();
+
+    for (index, tab) in chrome.tabs.iter().enumerate() {
+        let Some(slot) = layout.tabs.get(index) else {
+            continue;
+        };
+        let title = truncate_title(tab.title, slot.max_chars);
+        let color = if tab.active { palette.foreground } else { dim };
+        buffers.push(shape_label(
+            font_system,
+            metrics,
+            chrome.font_family,
+            &title,
+            tab.active,
+            color,
+        ));
+        positions.push((slot.label.x, top));
+
+        let close_color = if tab.active {
+            palette.foreground
+        } else {
+            close_dim
+        };
+        buffers.push(shape_label(
+            font_system,
+            metrics,
+            chrome.font_family,
+            "×",
+            false,
+            close_color,
+        ));
+        positions.push((slot.close.x + (slot.close.w - chrome.char_w) * 0.5, top));
+    }
+
+    buffers.push(shape_label(
+        font_system,
+        metrics,
+        chrome.font_family,
+        "+",
+        false,
+        close_dim,
+    ));
+    positions.push((layout.plus.x + (layout.plus.w - chrome.char_w) * 0.5, top));
+
+    (buffers, positions)
+}
+
+fn shape_label(
+    font_system: &mut FontSystem,
+    metrics: Metrics,
+    family: &str,
+    text: &str,
+    bold: bool,
+    color: Rgb,
+) -> Buffer {
+    let mut buffer = Buffer::new(font_system, metrics);
+    buffer.set_wrap(glyphon::Wrap::None);
+    buffer.set_size(None, None);
+    let attrs = Attrs::new()
+        .family(Family::Name(family))
+        .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
+        .color(Color::rgb(color.r, color.g, color.b));
+    buffer.set_text(text, &attrs, Shaping::Advanced, None);
+    buffer.shape_until_scroll(font_system, false);
+    buffer
 }
 
 fn to_glyphon_color(rgb: alacritty_terminal::vte::ansi::Rgb) -> Color {
@@ -734,8 +912,8 @@ fn build_scene(
 
     let cw = info.metrics.cell_w;
     let ch = info.metrics.cell_h;
-    let pad_x = info.padding_x;
-    let pad_y = info.padding_y;
+    let pad_x = info.origin_x + info.padding_x;
+    let pad_y = info.origin_y + info.padding_y;
     let bg_default = rgb_array(palette.background);
     let selection_color = rgb_array(palette.selection);
     let cursor_color = rgb_array(resolve_named(NamedColor::Cursor, dynamic, palette));
