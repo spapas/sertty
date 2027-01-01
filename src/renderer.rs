@@ -26,7 +26,7 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 use crate::config::{Palette, mix};
-use crate::layout::{ChromeLayout, PaneId, Rect, truncate_title};
+use crate::layout::{ChromeLayout, Divider, PaneId, truncate_title};
 use crate::terminal::{EventProxy, resolve_color, resolve_named};
 
 const BG_OVERLAP: f32 = 0.5;
@@ -126,7 +126,7 @@ pub struct ChromeTab<'a> {
 pub struct ChromeFrame<'a> {
     pub layout: &'a ChromeLayout,
     pub tabs: &'a [ChromeTab<'a>],
-    pub dividers: &'a [Rect],
+    pub dividers: &'a [Divider],
     pub palette: &'a Palette,
     pub font_family: &'a str,
     pub font_size: f32,
@@ -381,7 +381,8 @@ impl Renderer {
             0.16,
         ));
         for line in chrome.dividers {
-            push_rect(&mut quads, line.x, line.y, line.w, line.h, divider_color);
+            let r = line.rect;
+            push_rect(&mut quads, r.x, r.y, r.w, r.h, divider_color);
         }
 
         let (chrome_buffers, chrome_positions) = build_chrome_text(&mut self.font_system, chrome);

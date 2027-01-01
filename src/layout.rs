@@ -5,6 +5,8 @@ use std::mem;
 pub type PaneId = u64;
 
 pub const DIVIDER_WIDTH: f32 = 1.0;
+pub const MIN_RATIO: f32 = 0.08;
+pub const MAX_RATIO: f32 = 0.92;
 pub const TAB_BAR_HEIGHT: f32 = 34.0;
 pub const TAB_PAD_X: f32 = 10.0;
 pub const TAB_MAX_WIDTH: f32 = 190.0;
@@ -157,6 +159,69 @@ impl PaneNode {
     pub fn take_root(root: &mut PaneNode) -> PaneNode {
         mem::replace(root, PaneNode::Leaf(u64::MAX))
     }
+
+    /// Set the split ratio of the first split node found at `path`
+    /// (`0` = first child, `1` = second child).
+    pub fn set_ratio(&mut self, path: &[u8], ratio: f32) -> bool {
+        let mut node = self;
+        for &step in path {
+            let PaneNode::Split { first, second, .. } = node else {
+                return false;
+            };
+            node = if step == 0 { first } else { second };
+        }
+        match node {
+            PaneNode::Split { ratio: current, .. } => {
+                *current = ratio.clamp(MIN_RATIO, MAX_RATIO);
+                true
+            }
+            PaneNode::Leaf(_) => false,
+        }
+    }
+
+    /// Grow or shrink the pane `pane` one split boundary toward `dir`.
+    /// Deeper splits win; otherwise the nearest ancestor split on that axis.
+    pub fn resize_pane(&mut self, pane: PaneId, dir: Direction, delta: f32) -> bool {
+        let PaneNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return false;
+        };
+        let in_first = first.contains(pane);
+        let in_second = second.contains(pane);
+        if !in_first && !in_second {
+            return false;
+        }
+        let handled = if in_first {
+            first.resize_pane(pane, dir, delta)
+        } else {
+            second.resize_pane(pane, dir, delta)
+        };
+        if handled {
+            return true;
+        }
+
+        let axis_match = (*axis == SplitAxis::LeftRight
+            && matches!(dir, Direction::Left | Direction::Right))
+            || (*axis == SplitAxis::TopBottom && matches!(dir, Direction::Up | Direction::Down));
+        if !axis_match {
+            return false;
+        }
+        let positive = matches!(dir, Direction::Right | Direction::Down);
+        if in_first && positive {
+            *ratio = (*ratio + delta).clamp(MIN_RATIO, MAX_RATIO);
+            return true;
+        }
+        if in_second && !positive {
+            *ratio = (*ratio - delta).clamp(MIN_RATIO, MAX_RATIO);
+            return true;
+        }
+        false
+    }
 }
 
 /// Split `bounds` along `axis`; returns the two child rectangles and the divider.
@@ -198,14 +263,56 @@ pub struct PaneRect {
     pub rect: Rect,
 }
 
+/// A draggable split divider with the path of its split node and the node's full bounds.
+#[derive(Clone, Debug)]
+pub struct Divider {
+    pub rect: Rect,
+    pub axis: SplitAxis,
+    pub bounds: Rect,
+    pub path: Vec<u8>,
+}
+
+impl Divider {
+    pub fn hit(&self, x: f32, y: f32, slop: f32) -> bool {
+        let expanded = Rect::new(
+            self.rect.x - slop,
+            self.rect.y - slop,
+            self.rect.w + slop * 2.0,
+            self.rect.h + slop * 2.0,
+        );
+        expanded.contains(x, y)
+    }
+
+    /// Ratio for a drag at (x, y) within the split node's bounds.
+    pub fn ratio_at(&self, x: f32, y: f32, divider: f32) -> f32 {
+        let (pos, origin, size) = match self.axis {
+            SplitAxis::LeftRight => (x, self.bounds.x, self.bounds.w),
+            SplitAxis::TopBottom => (y, self.bounds.y, self.bounds.h),
+        };
+        let usable = (size - divider).max(1.0);
+        ((pos - origin) / usable).clamp(MIN_RATIO, MAX_RATIO)
+    }
+}
+
 pub fn layout_tree(
     root: &PaneNode,
     bounds: Rect,
     divider: f32,
     panes: &mut Vec<PaneRect>,
-    dividers: &mut Vec<Rect>,
+    dividers: &mut Vec<Divider>,
 ) {
-    match root {
+    layout_node(root, bounds, divider, &mut Vec::new(), panes, dividers);
+}
+
+fn layout_node(
+    node: &PaneNode,
+    bounds: Rect,
+    divider: f32,
+    path: &mut Vec<u8>,
+    panes: &mut Vec<PaneRect>,
+    dividers: &mut Vec<Divider>,
+) {
+    match node {
         PaneNode::Leaf(id) => panes.push(PaneRect {
             id: *id,
             rect: bounds,
@@ -217,9 +324,18 @@ pub fn layout_tree(
             second,
         } => {
             let (first_rect, second_rect, line) = split_rect(bounds, *axis, *ratio, divider);
-            dividers.push(line);
-            layout_tree(first, first_rect, divider, panes, dividers);
-            layout_tree(second, second_rect, divider, panes, dividers);
+            dividers.push(Divider {
+                rect: line,
+                axis: *axis,
+                bounds,
+                path: path.clone(),
+            });
+            path.push(0);
+            layout_node(first, first_rect, divider, path, panes, dividers);
+            path.pop();
+            path.push(1);
+            layout_node(second, second_rect, divider, path, panes, dividers);
+            path.pop();
         }
     }
 }
@@ -407,7 +523,68 @@ mod tests {
         assert_eq!(panes.len(), 2);
         assert_eq!(panes[0].rect, Rect::new(0.0, 34.0, 400.0, 600.0));
         assert_eq!(panes[1].rect, Rect::new(401.0, 34.0, 400.0, 600.0));
-        assert_eq!(dividers[0], Rect::new(400.0, 34.0, 1.0, 600.0));
+        assert_eq!(dividers[0].rect, Rect::new(400.0, 34.0, 1.0, 600.0));
+        assert_eq!(dividers[0].axis, SplitAxis::LeftRight);
+        assert!(dividers[0].path.is_empty());
+        assert_eq!(dividers[0].bounds, Rect::new(0.0, 34.0, 801.0, 600.0));
+    }
+
+    #[test]
+    fn set_ratio_and_divider_drag() {
+        let mut root = PaneNode::leaf(1);
+        root.split_leaf(1, SplitAxis::LeftRight, 2);
+        root.split_leaf(2, SplitAxis::TopBottom, 3);
+
+        let mut panes = Vec::new();
+        let mut dividers = Vec::new();
+        layout_tree(
+            &root,
+            Rect::new(0.0, 0.0, 801.0, 601.0),
+            1.0,
+            &mut panes,
+            &mut dividers,
+        );
+        // Root divider is index 0, nested right-column divider path [1].
+        assert_eq!(dividers[0].path, Vec::<u8>::new());
+        assert_eq!(dividers[1].path, vec![1]);
+        assert_eq!(dividers[1].axis, SplitAxis::TopBottom);
+
+        assert!(root.set_ratio(&[1], 0.25));
+        let mut panes = Vec::new();
+        let mut dividers = Vec::new();
+        layout_tree(
+            &root,
+            Rect::new(0.0, 0.0, 801.0, 601.0),
+            1.0,
+            &mut panes,
+            &mut dividers,
+        );
+        assert_eq!(panes[1].rect.h, 150.0);
+        assert_eq!(panes[2].rect.y, 151.0);
+        assert_eq!(panes[2].rect.h, 450.0);
+
+        let divider = &dividers[1];
+        assert!(divider.hit(401.0 + 400.0, 152.0, 4.0));
+        assert!(!divider.hit(100.0, 152.0, 4.0));
+        let ratio = divider.ratio_at(700.0, 151.0 + 150.0, 1.0);
+        assert!((ratio - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn keyboard_resize_pane_moves_adjacent_boundary() {
+        let mut root = PaneNode::leaf(1);
+        root.split_leaf(1, SplitAxis::LeftRight, 2);
+        root.split_leaf(2, SplitAxis::TopBottom, 3);
+
+        // Pane 1 (left, first child) grows right -> root ratio increases.
+        assert!(root.resize_pane(1, Direction::Right, 0.1));
+        assert!(!root.resize_pane(1, Direction::Left, 0.1));
+        // Pane 3 (bottom-right, second child of nested split) grows up -> ratio decreases.
+        assert!(root.resize_pane(3, Direction::Up, 0.1));
+        assert!(!root.resize_pane(3, Direction::Down, 0.1));
+        // Pane 2 (top-right) grows right via root split? It is in second child,
+        // direction Right cannot grow it inside the root; no deeper split -> false.
+        assert!(!root.resize_pane(2, Direction::Right, 0.1));
     }
 
     #[test]

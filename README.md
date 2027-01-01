@@ -4,12 +4,13 @@ A Windows terminal emulator in Rust. GPU rendered (wgpu + glyphon), VT emulation
 
 ![sertty screenshot](docs/screenshot.png)
 
-Current version: **0.2.0** — see [CHANGELOG.md](CHANGELOG.md).
+Current version: **0.3.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
 - Native Windows window (winit), GPU text rendering with font fallback (CJK, emoji, box drawing)
 - Tabs and split panes (binary split tree), one shell per pane, tab strip with titles, close buttons and new-tab button
+- Resizable panes: drag split dividers with the mouse or use `Alt+Shift+Arrows`
 - ConPTY shell: `pwsh.exe` (default), `powershell.exe`, `cmd.exe`, or any command
 - 16/256 color and 24-bit truecolor, bold, italic, underline, double underline, strikeout, reverse, dim, hidden
 - 9 built-in themes, scrollback, selection (mouse, double-click word, triple-click line), copy/paste, OSC 52
@@ -71,6 +72,7 @@ If `font_family` is not installed, sertty falls back to Cascadia Mono → Cascad
 | Ctrl+Shift+E | Split down |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Alt+Arrows | Move focus between panes |
+| Alt+Shift+Arrows | Resize active pane |
 | Ctrl+Shift+C / Ctrl+Insert | Copy selection |
 | Ctrl+Shift+V / Shift+Insert | Paste |
 | Ctrl+Shift+F | Next theme |
@@ -80,7 +82,7 @@ If `font_family` is not installed, sertty falls back to Cascadia Mono → Cascad
 | Alt+F4 | Close |
 | Right click | Copy selection, else paste |
 
-Tab strip supports mouse: click to switch, click `×` to close a tab, click `+` for a new tab. Clicking a pane focuses it. Mouse wheel scrolls scrollback of the pane under the cursor; Shift+wheel forces local scrollback while an app captures the mouse.
+Tab strip supports mouse: click to switch, click `×` to close a tab, click `+` for a new tab. Clicking a pane focuses it; dragging a divider resizes adjacent panes (cursor changes on hover). Mouse wheel scrolls scrollback of the pane under the cursor; Shift+wheel forces local scrollback while an app captures the mouse.
 
 ## Architecture
 

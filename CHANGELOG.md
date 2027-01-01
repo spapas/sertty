@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
+### Added
+
+- Draggable split dividers: drag with left mouse to resize adjacent panes; hover changes cursor to column/row resize.
+- Divider hit slop and ratio math in `layout::Divider` (`hit`, `ratio_at`), clamped to 8–92%.
+- Keyboard pane resize with `Alt+Shift+Arrows`; resizes the nearest split boundary in that direction.
+- Split nodes store stable paths for divider lookup (`PaneNode::set_ratio`, `PaneNode::resize_pane`).
+- Unit tests for divider paths, drag ratio math and keyboard resize.
+
 ## [0.2.0] - 2027-01-01
 
 ### Added
@@ -41,6 +51,7 @@ First public release.
 - Config file at `%APPDATA%\sertty\config.toml` with auto-generated template and fallback defaults.
 - Unit tests for key encoding, mouse reports, paste normalization, indexed colors, and OSC color queries.
 
-[Unreleased]: https://github.com/spapas/sertty/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/spapas/sertty/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/spapas/sertty/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/spapas/sertty/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/spapas/sertty/releases/tag/v0.1.0

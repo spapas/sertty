@@ -47,7 +47,7 @@ Single UI thread owns `App`, `Renderer`, all `Pane`s and `Tab`s. Each pane has i
 |---|---|
 | `main.rs` | Load config, collect CLI shell override (`std::env::args().skip(1)`), run winit event loop. |
 | `config.rs` | `Config` (serde, defaults, template at `%APPDATA%\sertty\config.toml`), `Palette`, `THEMES`, `mix`, `theme_index`, `palette`. No UI/GPU types. |
-| `layout.rs` | Pure geometry/tree types: `PaneId`, `Rect`, `SplitAxis`, `PaneNode` (`split_leaf`, `without_leaf`, `leaves`), `split_rect`, `layout_tree` → `PaneRect`/dividers, `neighbor` focus movement, `ChromeLayout` tab strip geometry + hit zones, `truncate_title`. Unit tested. |
+| `layout.rs` | Pure geometry/tree types: `PaneId`, `Rect`, `SplitAxis`, `PaneNode` (`split_leaf`, `without_leaf`, `leaves`, `set_ratio`, `resize_pane`), `Divider { rect, axis, bounds, path }` with `hit`/`ratio_at`, `split_rect`, `layout_tree` → `PaneRect`/dividers, `neighbor` focus movement, `ChromeLayout` tab strip geometry + hit zones, `truncate_title`. Unit tested. |
 | `pty.rs` | `UserEvent` enum (`PtyOutput(PaneId, bytes)`, `PtyClosed(PaneId)`, `Term(PaneId, Event)`), `Pty` (spawn/resize/write/kill), `shell_command` resolution, `working_dir`, reader thread. Knows nothing about rendering. |
 | `terminal.rs` | `EventProxy { proxy, pane_id }` (`EventListener` → `UserEvent::Term(pane_id, event)`), `Terminal` wrapper (`Term<EventProxy>` + `Processor`), `resolve_color`, `resolve_named`, `resolve_osc_color`. Owns color resolution rules. |
 | `input.rs` | Pure functions: `encode_key(KeyEvent, ModifiersState, KeyModes)`, `mouse_report`, `mouse_modifier_bits`, `paste_bytes`. Unit tested. |
@@ -71,7 +71,9 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 ### Tabs and panes
 
 - `Tab { root: PaneNode, active: PaneId }` holds a binary split tree of panes; `Pane` holds `Terminal`, `Pty`, `cols`, `rows`, `title`.
-- Splits are equal (`ratio: 0.5`) with `SplitAxis::LeftRight` (split right) or `TopBottom` (split down); `split_rect` reserves a `1px * scale` divider.
+- New splits start at `ratio: 0.5` with `SplitAxis::LeftRight` (split right) or `TopBottom` (split down); `split_rect` reserves a `1px * scale` divider.
+- `layout_tree` emits `Divider` entries with the split node's `path` (0 = first child, 1 = second) and `bounds`. Dragging a divider hit-tests within `DIVIDER_HIT_SLOP * scale`, computes `ratio_at` (clamped `MIN_RATIO..MAX_RATIO` = 8–92%) and calls `root.set_ratio(path, ratio)` + `relayout`. Hover switches cursor to `ColResize`/`RowResize`.
+- Keyboard resize (`Alt+Shift+Arrows`) calls `root.resize_pane(active, dir, 0.03)`: deepest matching split first, else nearest ancestor split on that axis; grows the active pane toward the arrow.
 - `relayout` computes layouts for every tab (including hidden ones), derives cols/rows from each pane rect minus padding, and resizes terminal + PTY only when grid size changes.
 - `close_pane` removes the leaf via `PaneNode::without_leaf` (collapses single-child splits); if leaf was active, active becomes `first_leaf` of remaining tree. Empty tab is removed; empty tab list exits the app.
 - Closing a tab removes all its panes and drops their PTYs. Dropping a pane kills its child; late `PtyClosed`/`Term` events for removed `PaneId`s are ignored.
@@ -113,7 +115,8 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 ### Input encoding
 
 - `encode_key`: named keys first (arrows/home/end tie to `APP_CURSOR` mode, tilde keys, F1–F12, Enter honors `LINE_FEED_NEW_LINE`, Ctrl+Backspace=0x08), then Ctrl+char → C0 byte, Alt as ESC prefix (AltGr = ctrl+alt is passed through as text), else `KeyEvent.text` (layout/dead-key aware).
-- App shortcuts are handled in `App::handle_key` before `encode_key`: Ctrl+Shift+T (new tab), Ctrl+Shift+W (close pane/tab), Ctrl+Shift+D/E (split right/down), Ctrl+Tab / Ctrl+Shift+Tab (switch tab), Alt+Arrows (focus pane when split), Ctrl+Shift+C/V (copy/paste), Ctrl+Shift+F (theme), Ctrl+Shift+=/-/0 (zoom), Shift+Insert, Ctrl+Insert, Alt+F4 (in `window_event`), F11, Shift+PageUp/PageDown. `handle_key` returns `true` when the app should exit (last pane closed).
+- App shortcuts are handled in `App::handle_key` before `encode_key`: Ctrl+Shift+T (new tab), Ctrl+Shift+W (close pane/tab), Ctrl+Shift+D/E (split right/down), Ctrl+Tab / Ctrl+Shift+Tab (switch tab), Alt+Arrows (focus pane when split), Alt+Shift+Arrows (resize active pane), Ctrl+Shift+C/V (copy/paste), Ctrl+Shift+F (theme), Ctrl+Shift+=/-/0 (zoom), Shift+Insert, Ctrl+Insert, Alt+F4 (in `window_event`), F11, Shift+PageUp/PageDown. `handle_key` returns `true` when the app should exit (last pane closed).
+- Divider drag is checked in `handle_mouse_press` before pane hit testing; `MouseState.divider_drag` holds the divider across `CursorMoved`/`MouseButton::Released`.
 - Typing goes only to the active pane; it scrolls that pane to bottom and clears its selection.
 - Mouse reporting: SGR (`\x1b[<b;x;yM/m`) when `SGR_MOUSE`, else X10 (`\x1b[M` + 32-offset, 1-based). Shift bypasses reporting for local selection/scroll. Wheel reports 64/65 when app captures mouse, else alternate-scroll arrows in alt screen, else `Scroll::Delta(±3)`.
 - Bracketed paste wraps normalized text in `ESC[200~ ... ESC[201~`.

@@ -19,7 +19,7 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 use crate::config::{Config, Palette, THEMES, palette, theme_index};
 use crate::input::{self, KeyModes, mouse_modifier_bits};
 use crate::layout::{
-    ChromeLayout, DIVIDER_WIDTH, Direction, PaneId, PaneNode, PaneRect, Rect, SplitAxis,
+    ChromeLayout, DIVIDER_WIDTH, Direction, Divider, PaneId, PaneNode, PaneRect, Rect, SplitAxis,
     TAB_BAR_HEIGHT, TAB_FONT_SCALE, layout_tree, neighbor, split_rect,
 };
 use crate::pty::{Pty, UserEvent};
@@ -33,6 +33,8 @@ const MULTI_CLICK_SLOP_PX: f64 = 6.0;
 const WHEEL_LINES_PER_NOTCH: f64 = 3.0;
 const FONT_SIZE_MIN: f32 = 6.0;
 const FONT_SIZE_MAX: f32 = 48.0;
+const DIVIDER_HIT_SLOP: f32 = 5.0;
+const KEYBOARD_RESIZE_STEP: f32 = 0.03;
 
 const FOCUS_IN: &[u8] = b"\x1b[I";
 const FOCUS_OUT: &[u8] = b"\x1b[O";
@@ -50,6 +52,24 @@ struct Tab {
     active: PaneId,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoverKind {
+    Default,
+    Text,
+    ColResize,
+    RowResize,
+}
+
+impl Default for HoverKind {
+    fn default() -> Self {
+        Self::Default
+    }
+}
+
+struct DividerDrag {
+    divider: Divider,
+}
+
 /// Selection and mouse-reporting state.
 #[derive(Default)]
 struct MouseState {
@@ -58,11 +78,12 @@ struct MouseState {
     selecting: bool,
     selection_pane: Option<PaneId>,
     report_pane: Option<PaneId>,
+    divider_drag: Option<DividerDrag>,
     last_click_time: Option<Instant>,
     last_click_pos: (f64, f64),
     click_count: u8,
     last_reported_cell: Option<(PaneId, usize, usize)>,
-    text_cursor_set: bool,
+    hover: HoverKind,
 }
 
 #[derive(Clone, Copy)]
@@ -250,7 +271,7 @@ impl App {
         (DIVIDER_WIDTH * self.scale).max(1.0)
     }
 
-    fn pane_layouts(&self, tab_index: usize) -> (Vec<PaneRect>, Vec<Rect>) {
+    fn pane_layouts(&self, tab_index: usize) -> (Vec<PaneRect>, Vec<Divider>) {
         let mut panes = Vec::new();
         let mut dividers = Vec::new();
         let bounds = self.content_rect();
@@ -268,7 +289,7 @@ impl App {
         (panes, dividers)
     }
 
-    fn active_layout(&self) -> (Vec<PaneRect>, Vec<Rect>) {
+    fn active_layout(&self) -> (Vec<PaneRect>, Vec<Divider>) {
         self.pane_layouts(self.active_tab)
     }
 
@@ -278,6 +299,47 @@ impl App {
             .into_iter()
             .find(|pane| pane.id == pane_id)
             .map(|pane| (pane.id, pane.rect))
+    }
+
+    fn divider_at(&self, pos: (f64, f64)) -> Option<Divider> {
+        if pos.1 < self.tab_bar_height as f64 {
+            return None;
+        }
+        let slop = DIVIDER_HIT_SLOP * self.scale;
+        self.active_layout()
+            .1
+            .into_iter()
+            .find(|divider| divider.hit(pos.0 as f32, pos.1 as f32, slop))
+    }
+
+    fn set_hover(&mut self, kind: HoverKind) {
+        if self.mouse.hover == kind {
+            return;
+        }
+        self.mouse.hover = kind;
+        if let Some(window) = &self.window {
+            window.set_cursor(match kind {
+                HoverKind::Default => CursorIcon::Default,
+                HoverKind::Text => CursorIcon::Text,
+                HoverKind::ColResize => CursorIcon::ColResize,
+                HoverKind::RowResize => CursorIcon::RowResize,
+            });
+        }
+    }
+
+    fn resize_active_pane(&mut self, dir: Direction) {
+        let Some(tab_index) = self.tabs.get(self.active_tab).map(|_| self.active_tab) else {
+            return;
+        };
+        let active = self.tabs[tab_index].active;
+        let changed = self.tabs[tab_index]
+            .root
+            .resize_pane(active, dir, KEYBOARD_RESIZE_STEP);
+        if !changed {
+            return;
+        }
+        self.relayout();
+        self.request_redraw();
     }
 
     fn chrome_layout(&self, titles: &[String]) -> ChromeLayout {
@@ -753,6 +815,20 @@ impl App {
             }
         }
 
+        if alt && shift && !ctrl {
+            let direction = match &event.logical_key {
+                Key::Named(NamedKey::ArrowLeft) => Some(Direction::Left),
+                Key::Named(NamedKey::ArrowRight) => Some(Direction::Right),
+                Key::Named(NamedKey::ArrowUp) => Some(Direction::Up),
+                Key::Named(NamedKey::ArrowDown) => Some(Direction::Down),
+                _ => None,
+            };
+            if let Some(dir) = direction {
+                self.resize_active_pane(dir);
+                return false;
+            }
+        }
+
         match &event.logical_key {
             Key::Named(NamedKey::F11) => {
                 self.toggle_fullscreen();
@@ -823,6 +899,19 @@ impl App {
                 self.switch_tab(index);
             }
             return false;
+        }
+
+        if button == MouseButton::Left {
+            if let Some(divider) = self.divider_at(pos) {
+                self.mouse.divider_drag = Some(DividerDrag { divider });
+                self.mouse.button_down = Some(button);
+                self.mouse.selecting = false;
+                self.mouse.selection_pane = None;
+                self.mouse.report_pane = None;
+                self.mouse.last_reported_cell = None;
+                self.reset_blink();
+                return false;
+            }
         }
 
         let Some((pane_id, rect)) = self.hit_pane(pos) else {
@@ -923,6 +1012,11 @@ impl App {
         if self.mouse.button_down != Some(button) {
             return;
         }
+        if self.mouse.divider_drag.take().is_some() {
+            self.mouse.button_down = None;
+            self.mouse.last_reported_cell = None;
+            return;
+        }
         self.mouse.button_down = None;
         self.mouse.last_reported_cell = None;
 
@@ -975,18 +1069,37 @@ impl App {
 
     fn handle_cursor_moved(&mut self, pos: (f64, f64)) {
         self.mouse.cursor_pos = pos;
-        let over_bar = pos.1 < self.tab_bar_height as f64;
-        if let Some(window) = &self.window {
-            let want_text = !over_bar;
-            if want_text != self.mouse.text_cursor_set {
-                window.set_cursor(if want_text {
-                    CursorIcon::Text
-                } else {
-                    CursorIcon::Default
-                });
-                self.mouse.text_cursor_set = want_text;
+
+        if self.mouse.divider_drag.is_some() && self.mouse.button_down == Some(MouseButton::Left) {
+            let Some(drag) = self.mouse.divider_drag.as_ref() else {
+                return;
+            };
+            let ratio = drag
+                .divider
+                .ratio_at(pos.0 as f32, pos.1 as f32, self.divider_width());
+            let path = drag.divider.path.clone();
+            let changed = self
+                .tabs
+                .get_mut(self.active_tab)
+                .is_some_and(|tab| tab.root.set_ratio(&path, ratio));
+            if changed {
+                self.relayout();
+                self.request_redraw();
             }
+            return;
         }
+
+        let hover = if pos.1 < self.tab_bar_height as f64 {
+            HoverKind::Default
+        } else if let Some(divider) = self.divider_at(pos) {
+            match divider.axis {
+                SplitAxis::LeftRight => HoverKind::ColResize,
+                SplitAxis::TopBottom => HoverKind::RowResize,
+            }
+        } else {
+            HoverKind::Text
+        };
+        self.set_hover(hover);
 
         if self.mouse.selecting && self.mouse.button_down == Some(MouseButton::Left) {
             if let Some(pane_id) = self.mouse.selection_pane {
@@ -1342,7 +1455,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorLeft { .. } => {
                 if let Some(window) = &self.window {
                     window.set_cursor(CursorIcon::Default);
-                    self.mouse.text_cursor_set = false;
+                    self.mouse.hover = HoverKind::Default;
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => match state {
