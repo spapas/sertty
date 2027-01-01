@@ -240,15 +240,8 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(window: Arc<Window>, display: OwnedDisplayHandle) -> Result<Self> {
-        // Prefer OpenGL: on Windows the GL driver footprint is far smaller than
-        // DX12/Vulkan (roughly 40 MB vs 250 MB private bytes on Intel GPUs).
-        let order: Vec<Backends> = match std::env::var("SERTTY_BACKEND").ok().as_deref() {
-            Some("gl") => vec![Backends::GL],
-            Some("dx12") => vec![Backends::DX12],
-            _ => vec![Backends::GL, Backends::DX12],
-        };
         let mut errors = Vec::new();
-        for backends in order {
+        for backends in backend_order() {
             match Self::with_backends(window.clone(), display.clone(), backends) {
                 Ok(renderer) => return Ok(renderer),
                 Err(err) => errors.push(format!("{backends:?}: {err:#}")),
@@ -870,6 +863,36 @@ fn shape_label(
     buffer.set_text(text, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(font_system, false);
     buffer
+}
+
+#[cfg(target_os = "windows")]
+fn default_backends() -> Vec<Backends> {
+    // Prefer OpenGL: on Windows the GL driver footprint is far smaller than
+    // DX12/Vulkan (roughly 40 MB vs 250 MB private bytes on Intel GPUs).
+    vec![Backends::GL, Backends::DX12]
+}
+
+#[cfg(target_os = "macos")]
+fn default_backends() -> Vec<Backends> {
+    vec![Backends::METAL]
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn default_backends() -> Vec<Backends> {
+    vec![Backends::GL, Backends::VULKAN]
+}
+
+fn backend_order() -> Vec<Backends> {
+    if let Ok(value) = std::env::var("SERTTY_BACKEND") {
+        match value.to_ascii_lowercase().as_str() {
+            "gl" => return vec![Backends::GL],
+            "dx12" => return vec![Backends::DX12],
+            "vulkan" => return vec![Backends::VULKAN],
+            "metal" => return vec![Backends::METAL],
+            _ => {}
+        }
+    }
+    default_backends()
 }
 
 fn to_glyphon_color(rgb: alacritty_terminal::vte::ansi::Rgb) -> Color {

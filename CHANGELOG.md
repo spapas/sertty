@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
+### Added
+
+- Linux and macOS support: default shell `$SHELL` with zsh/bash/sh fallback, Unix config at `$XDG_CONFIG_HOME/sertty/config.toml` or `~/.config/sertty/config.toml`, home directory from `$HOME`, LF clipboard line endings on Unix.
+- Per-platform `wgpu` backends: Windows `GL`→`DX12`, Linux/BSD `GL`→`Vulkan`, macOS `Metal` (`SERTTY_BACKEND` overrides).
+- GitHub Actions CI: tests and release builds on Windows, Linux and macOS; on `v*` tags uploads `x86_64-pc-windows-msvc` zip, `x86_64-unknown-linux-gnu` tar.gz, `aarch64-apple-darwin` tar.gz and `x86_64-apple-darwin` tar.gz to the GitHub release.
+
+### Changed
+
+- Release profile, build configuration and docs updated for cross-platform builds.
+
 ## [0.7.0] - 2027-01-01
 
 ### Changed
@@ -95,7 +107,8 @@ First public release.
 - Config file at `%APPDATA%\sertty\config.toml` with auto-generated template and fallback defaults.
 - Unit tests for key encoding, mouse reports, paste normalization, indexed colors, and OSC color queries.
 
-[Unreleased]: https://github.com/spapas/sertty/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/spapas/sertty/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/spapas/sertty/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/spapas/sertty/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/spapas/sertty/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/spapas/sertty/compare/v0.4.0...v0.5.0

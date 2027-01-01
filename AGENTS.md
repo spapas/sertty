@@ -9,7 +9,7 @@ Guidance for contributors and coding agents working on sertty.
 - `wgpu 30` — surfaces, render pipelines, quad rendering
 - `glyphon 0.12` + `cosmic-text 0.19` — shaping, glyph atlas, text rendering
 - `alacritty_terminal 0.26` — VT parser (`vte::ansi::Processor`) + grid/state (`Term`)
-- `portable-pty 0.9` — Windows ConPTY shell process
+- `portable-pty 0.9` — shell process: ConPTY on Windows, PTY on Linux/macOS
 - `arboard` (default-features off, text clipboard only) — system clipboard
 - `serde` + `toml` — config file
 
@@ -23,7 +23,7 @@ Guidance for contributors and coding agents working on sertty.
   |   panes: HashMap<PaneId, Pane { Terminal, Pty, grid }>     |   +------------------+
   |   keyboard/mouse -> input.rs -> bytes                       |         |
   |   bytes -> active/clicked pane Pty::write() ---------------+-->+------------------+
-  |                                                             |   | shell (ConPTY)   |
+  |                                                             |   | shell (PTY)      |
   |   UserEvent::PtyOutput(pane_id, Vec<u8>) <------------------ EventLoopProxy
   |   -> pane.terminal.feed()                                   |
   |      vte Processor -> alacritty Term<EventProxy> grid        |   UserEvent::Term(pane_id, Event)
@@ -46,7 +46,7 @@ Single UI thread owns `App`, `Renderer`, all `Pane`s and `Tab`s. Each pane has i
 | File | Responsibility |
 |---|---|
 | `main.rs` | Load config, collect CLI shell override (`std::env::args().skip(1)`), run winit event loop. |
-| `config.rs` | `Config` (serde, defaults, template at `%APPDATA%\sertty\config.toml`), `Palette`, `THEMES`, `mix`, `theme_index`, `palette`. No UI/GPU types. |
+| `config.rs` | `Config` (serde, defaults, template at `%APPDATA%\sertty\config.toml`; Unix: `$XDG_CONFIG_HOME/sertty/config.toml` or `~/.config/sertty/config.toml`), `Palette`, `THEMES`, `mix`, `theme_index`, `palette`. No UI/GPU types. |
 | `layout.rs` | Pure geometry/tree types: `PaneId`, `Rect`, `SplitAxis`, `PaneNode` (`split_leaf`, `without_leaf`, `leaves`, `set_ratio`, `resize_pane`), `Divider { rect, axis, bounds, path }` with `hit`/`ratio_at`, `split_rect`, `layout_tree` → `PaneRect`/dividers, `neighbor` focus movement, `ChromeLayout` tab strip geometry + hit zones, `truncate_title`. Unit tested. |
 | `pty.rs` | `UserEvent` enum (`PtyOutput(PaneId, bytes)`, `PtyClosed(PaneId)`, `Term(PaneId, Event)`), `Pty` (spawn/resize/write/kill), `shell_command` resolution, `working_dir`, reader thread. Knows nothing about rendering. |
 | `terminal.rs` | `EventProxy { proxy, pane_id }` (`EventListener` → `UserEvent::Term(pane_id, event)`), `Terminal` wrapper (`Term<EventProxy>` + `Processor`), `resolve_color`, `resolve_named`, `resolve_osc_color`. Owns color resolution rules. |
@@ -101,7 +101,7 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 - Each pane has an outer `Rect`; cell origin is `rect.x + padding_x`, `rect.y + padding_y` (`FrameInfo.origin_x/y` + padding). Tab bar occupies `0..tab_bar_height` above the content area.
 - Cursor point from `renderable_content()` is compared with cell `Point` in grid coordinates.
 - Mouse cell hit: `col = floor((x - (rect.x + pad_x)) / cell_w)`, clamped to pane cols/rows; selection side `Left` if fractional x < 0.5 else `Right`.
-- `SelectionRange::contains(point)` decides selection highlight; `Term::selection_to_string()` produces copy text (`\n` → `\r\n` on Windows clipboard).
+- `SelectionRange::contains(point)` decides selection highlight; `Term::selection_to_string()` produces copy text (`\n` → `\r\n` on Windows clipboard only).
 
 ### PTY and shells
 
@@ -110,9 +110,9 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 - Shell resolution order in `pty.rs`:
   1. CLI override: first arg = program, rest = args (`sertty pwsh` → `pwsh.exe`).
   2. `config.shell` (+ `shell_args`, else `-NoLogo` only for pwsh/powershell).
-  3. `cmd.exe` default.
-- `normalize_shell` maps `cmd`→`cmd.exe`, `pwsh`→`pwsh.exe`, `powershell`→`powershell.exe`.
-- Env set in child: `TERM=xterm-256color`, `COLORTERM=truecolor`. cwd: `working_dir` if valid dir, else `%USERPROFILE%`.
+  3. Platform default: `cmd.exe` on Windows; `$SHELL` on Unix, else `/bin/zsh` (macOS), `/bin/bash`, `/bin/sh`.
+- `normalize_shell` (Windows only) maps `cmd`→`cmd.exe`, `pwsh`→`pwsh.exe`, `powershell`→`powershell.exe`; Unix returns the name unchanged.
+- Env set in child: `TERM=xterm-256color`, `COLORTERM=truecolor`. cwd: `working_dir` if valid dir, else `%USERPROFILE%` (Windows) / `$HOME` (Unix).
 
 ### Input encoding
 
@@ -138,7 +138,7 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 
 ### Performance
 
-- Graphics backend order in `Renderer::new`: OpenGL first, then DX12 fallback (`SERTTY_BACKEND=gl|dx12` overrides for debugging). On Windows/Intel GL keeps private bytes near ~50 MB vs ~220–290 MB for Vulkan/DX12. wgpu is compiled with only `gles`, `dx12`, `wgsl`, `std`, `parking_lot`; `MemoryHints::MemoryUsage` is set on the device.
+- Graphics backend order in `Renderer::new` (`backend_order`/`default_backends`): Windows `GL` → `DX12`; Linux/BSD `GL` → `VULKAN`; macOS `METAL`. `SERTTY_BACKEND=gl|dx12|vulkan|metal` overrides for debugging. On Windows/Intel GL keeps private bytes near ~50 MB vs ~220–290 MB for Vulkan/DX12. `Cargo.toml` enables per-target wgpu features: Windows `gles+dx12`, macOS `metal`, other Unix `gles+vulkan` (plus `wgsl`, `std`, `parking_lot`); `MemoryHints::MemoryUsage` is set on the device.
 - Release profile in `Cargo.toml`: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"` (~6 MB exe).
 - Default scrollback is 2000 rows per pane (10_000 rows costs tens of MB per pane); configurable via `scrollback`.
 - PTY output chunks are accumulated per pane in `App::pending_output` (`UserEvent::PtyOutput` only appends bytes); `about_to_wait` feeds each pane once per event-loop wakeup and requests a single redraw (or refreshes search matches once).
@@ -161,7 +161,7 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 
 ### Config
 
-- `%APPDATA%\sertty\config.toml`; missing file writes template (including a full `[keys]` section with default shortcuts). Parse errors log to stderr and fall back to defaults. Configs without `[keys]` use built-in defaults; missing actions fall back to defaults. Older configs that still set `next_theme = "Ctrl+Shift+F"` conflict with the `find` default; users should update to `Ctrl+Shift+Y`.
+- Config path: `%APPDATA%\sertty\config.toml` on Windows; `$XDG_CONFIG_HOME/sertty/config.toml` or `~/.config/sertty/config.toml` on Unix. Missing file writes template (including a full `[keys]` section with default shortcuts). Parse errors log to stderr and fall back to defaults. Configs without `[keys]` use built-in defaults; missing actions fall back to defaults. Older configs that still set `next_theme = "Ctrl+Shift+F"` conflict with the `find` default; users should update to `Ctrl+Shift+Y`.
 - Defaults: github-dark, Cascadia Mono, 14.0, 1.2, padding 10.0, blink on, scrollback 2000, 1000×640.
 - `App` stores resolved `font_family` via `Renderer::resolve_family` (requested → Cascadia Mono → Cascadia Code → Consolas → Courier New).
 
@@ -172,12 +172,18 @@ Layering: `app` → `layout`, `terminal`, `input`, `pty`, `renderer`. Lower laye
 
 ## Commands
 
-```powershell
+```sh
 cargo fmt
 cargo check --all-targets
 cargo test
 cargo build --release
 ```
+
+## CI and releases
+
+- `.github/workflows/ci.yml`: on pushes to `main`, PRs and `v*` tags runs `cargo test --locked` + release build on `windows-latest`, `ubuntu-latest`, `macos-latest`.
+- On `v*` tags it also builds per-target binaries and uploads them to the GitHub release: `x86_64-pc-windows-msvc` (zip), `x86_64-unknown-linux-gnu` (tar.gz), `aarch64-apple-darwin` (tar.gz), `x86_64-apple-darwin` (tar.gz, cross-compiled on the arm64 runner).
+- Release flow: bump version in `Cargo.toml`/README/CHANGELOG, commit, push `main`, push tag `vX.Y.Z`, then update the release body from the CHANGELOG section (`gh release edit`).
 
 ## Gotchas
 
@@ -186,7 +192,7 @@ cargo build --release
 - winit 0.30: `KeyEvent.logical_key` matched by reference; modifiers come from `WindowEvent::ModifiersChanged`.
 - `alacritty_terminal::event::WindowSize` lives in `alacritty_terminal::event`, `Colors` in `alacritty_terminal::term::color`, `Cell`/`Flags` in `alacritty_terminal::term::cell`, `Side` in `alacritty_terminal::index`.
 - `TermDamage` is not used; redraw rebuilds scene from grid and re-shapes only changed segments.
-- Console subsystem is hidden in release builds (`windows_subsystem = "windows"`); debug builds keep stderr visible.
+- Console subsystem is hidden in Windows release builds (`cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")`); debug builds and Unix keep stderr visible.
 - UTF-8 source files; keep comments short and only where they explain why.
 
 ## Conventions

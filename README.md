@@ -1,19 +1,19 @@
 # sertty
 
-A Windows terminal emulator in Rust. GPU rendered (wgpu + glyphon), VT emulation by `alacritty_terminal`, shell over ConPTY (`portable-pty`).
+A cross-platform terminal emulator in Rust (Windows, Linux, macOS). GPU rendered (wgpu + glyphon), VT emulation by `alacritty_terminal`, shells over ConPTY on Windows and PTY on Linux/macOS (`portable-pty`).
 
 ![sertty screenshot](docs/screenshot.png)
 
-Current version: **0.7.0** — see [CHANGELOG.md](CHANGELOG.md).
+Current version: **0.8.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
-- Native Windows window (winit), GPU text rendering with font fallback (CJK, emoji, box drawing)
-- Low-footprint renderer: OpenGL backend preferred on Windows (~100 MB working set vs ~300 MB DX12/Vulkan, automatic DX12 fallback), LTO/stripped ~6 MB exe
+- Native window (winit) on Windows, Linux and macOS, GPU text rendering with font fallback (CJK, emoji, box drawing)
+- Low-footprint renderer: OpenGL preferred on Windows/Linux (Metal on macOS) with automatic fallback, LTO/stripped ~6 MB exe
 - Tabs and split panes (binary split tree), one shell per pane, tab strip with titles, close buttons and new-tab button
 - Resizable panes: drag split dividers with the mouse or use `Alt+Shift+Arrows`
 - Scrollback search: `Ctrl+Shift+F`, case-insensitive substring across scrollback, highlighted matches, next/previous navigation
-- ConPTY shell: `cmd.exe` (default), `pwsh.exe`, `powershell.exe`, or any command
+- Shell: `cmd.exe` on Windows, `$SHELL` (zsh/bash/sh fallback) on Linux/macOS; any command via CLI/config (`pwsh.exe`, `powershell.exe`, etc.)
 - 16/256 color and 24-bit truecolor, bold, italic, underline, double underline, strikeout, reverse, dim, hidden
 - 9 built-in themes, scrollback, selection (mouse, double-click word, triple-click line), copy/paste, OSC 52
 - Cursor shapes (block, beam, underline, hollow), blinking, block cursor inversion
@@ -22,30 +22,36 @@ Current version: **0.7.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Build
 
-Requirements: Windows 10 1809+ (ConPTY), Rust 1.85+ (edition 2024), a Vulkan/DX12 GPU driver.
+Requirements: Windows 10 1809+ (ConPTY) or Linux/macOS, Rust 1.85+ (edition 2024), a GPU driver (OpenGL/DX12/Vulkan/Metal).
 
-```powershell
+```sh
 git clone https://github.com/spapas/sertty.git
 cd sertty
 cargo build --release
-# binary: target\release\sertty.exe
+# binary: target/release/sertty (sertty.exe on Windows)
 ```
+
+Release archives for Windows x64, Linux x64, macOS arm64 and macOS x64 are built by GitHub Actions on every `v*` tag (`cargo test` runs on all three platforms).
 
 ## Usage
 
 ```powershell
-sertty                      # default shell (cmd.exe)
-sertty cmd                  # cmd.exe explicitly
+sertty                      # default shell (cmd.exe on Windows, $SHELL on Linux/macOS)
+sertty cmd                  # Windows: cmd.exe explicitly
 sertty cmd.exe /K "echo hi"
 sertty pwsh -NoLogo         # PowerShell 7
 sertty powershell           # Windows PowerShell
+```
+
+```sh
+sertty /bin/bash            # Linux/macOS: explicit shell
 ```
 
 The first argument is the shell program; the rest are passed as arguments. Without arguments, `shell` from config is used.
 
 ## Configuration
 
-`%APPDATA%\sertty\config.toml` is created on first run.
+Config file: `%APPDATA%\sertty\config.toml` on Windows, `$XDG_CONFIG_HOME/sertty/config.toml` or `~/.config/sertty/config.toml` on Linux/macOS. Created on first run.
 
 ```toml
 theme = "github-dark"        # github-dark, github-light, catppuccin-mocha, tokyo-night,
@@ -58,7 +64,7 @@ cursor_blink = true
 scrollback = 2000          # rows per pane (higher = more RAM); raise for longer history
 window_width = 1000
 window_height = 640
-# shell = "pwsh.exe"         # default when unset: cmd.exe
+# shell = "pwsh.exe"         # default when unset: cmd.exe on Windows, $SHELL on Unix
 # shell_args = []
 # working_dir = "C:\\Users\\you"
 ```
@@ -139,7 +145,7 @@ config.rs    config file, themes, palettes, color mixing
 keybindings.rs configurable shortcuts: action table, parser, matcher (pure, tested)
 layout.rs    pane split tree, pane geometry, neighbours, tab strip geometry (pure, tested)
 search.rs    scrollback substring matcher over grid cells (pure, tested)
-pty.rs       ConPTY process, reader thread, shell resolution
+pty.rs       PTY process (ConPTY on Windows, PTY on Unix), reader thread, shell resolution
 terminal.rs  alacritty Term wrapper, VT processor, color resolution
 input.rs     keyboard/mouse encoding, paste normalization
 renderer.rs  wgpu quads (backgrounds, selection, cursor, decorations, tab bar) + glyphon text

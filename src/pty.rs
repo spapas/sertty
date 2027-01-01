@@ -116,12 +116,15 @@ fn working_dir(config: &Config) -> PathBuf {
             return path;
         }
     }
-    std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE");
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    home.map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Pick the CLI override, else the configured shell, else cmd.exe.
+/// Pick the CLI override, else the configured shell, else the platform default.
 fn shell_command(config: &Config, shell_override: Option<&[String]>) -> (String, Vec<String>) {
     if let Some((program, rest)) = shell_override.and_then(|parts| parts.split_first()) {
         return (normalize_shell(program), rest.to_vec());
@@ -139,9 +142,36 @@ fn shell_command(config: &Config, shell_override: Option<&[String]>) -> (String,
         }
     }
 
+    default_shell()
+}
+
+#[cfg(windows)]
+fn default_shell() -> (String, Vec<String>) {
     ("cmd.exe".to_string(), Vec::new())
 }
 
+#[cfg(not(windows))]
+fn default_shell() -> (String, Vec<String>) {
+    if let Some(shell) = std::env::var_os("SHELL") {
+        let shell = shell.to_string_lossy().to_string();
+        if !shell.trim().is_empty() {
+            return (shell, Vec::new());
+        }
+    }
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &["/bin/zsh", "/bin/bash", "/bin/sh"]
+    } else {
+        &["/bin/bash", "/bin/sh"]
+    };
+    for candidate in candidates {
+        if PathBuf::from(candidate).is_file() {
+            return ((*candidate).to_string(), Vec::new());
+        }
+    }
+    ("sh".to_string(), Vec::new())
+}
+
+#[cfg(windows)]
 fn normalize_shell(name: &str) -> String {
     match name.to_ascii_lowercase().as_str() {
         "cmd" => "cmd.exe".to_string(),
@@ -149,6 +179,11 @@ fn normalize_shell(name: &str) -> String {
         "powershell" => "powershell.exe".to_string(),
         _ => name.to_string(),
     }
+}
+
+#[cfg(not(windows))]
+fn normalize_shell(name: &str) -> String {
+    name.to_string()
 }
 
 fn default_args(program: &str) -> Vec<String> {

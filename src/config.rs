@@ -28,7 +28,7 @@ cursor_blink = true
 scrollback = 2000
 window_width = 1000
 window_height = 640
-# shell = "cmd.exe"          # default; use "pwsh.exe" or "powershell.exe" for PowerShell
+# shell = "cmd.exe"          # default on Windows; Unix uses $SHELL (zsh/bash/sh)
 # shell_args = []
 # working_dir = "C:\\Users\\you"
 
@@ -105,7 +105,9 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Load `%APPDATA%\sertty\config.toml`, writing a template when missing.
+    /// Load the platform config file (`%APPDATA%\sertty\config.toml` on Windows,
+    /// `$XDG_CONFIG_HOME/sertty/config.toml` or `~/.config/sertty/config.toml` elsewhere),
+    /// writing a template when missing.
     pub fn load() -> Self {
         let Some(path) = config_path() else {
             return Self::default();
@@ -130,9 +132,24 @@ impl Config {
     }
 }
 
+#[cfg(windows)]
 fn config_path() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")?;
     Some(PathBuf::from(base).join(CONFIG_DIR).join(CONFIG_FILE))
+}
+
+#[cfg(not(windows))]
+fn config_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(xdg).join(CONFIG_DIR).join(CONFIG_FILE));
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join(CONFIG_DIR)
+            .join(CONFIG_FILE),
+    )
 }
 
 fn write_template(path: &PathBuf) {

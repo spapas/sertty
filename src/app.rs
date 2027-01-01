@@ -893,6 +893,7 @@ impl App {
         else {
             return;
         };
+        #[cfg(windows)]
         let text = text.replace('\n', "\r\n");
         if let Ok(mut clipboard) = Clipboard::new() {
             let _ = clipboard.set_text(text);
