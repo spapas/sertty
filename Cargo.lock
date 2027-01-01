@@ -1859,24 +1859,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rterm"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "anyhow",
- "arboard",
- "bytemuck",
- "cosmic-text",
- "glyphon",
- "pollster",
- "portable-pty",
- "serde",
- "toml",
- "wgpu",
- "winit",
-]
-
-[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2025,6 +2007,24 @@ dependencies = [
  "cfg-if",
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sertty"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "anyhow",
+ "arboard",
+ "bytemuck",
+ "cosmic-text",
+ "glyphon",
+ "pollster",
+ "portable-pty",
+ "serde",
+ "toml",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]

@@ -21,7 +21,7 @@ use crate::pty::{Pty, UserEvent};
 use crate::renderer::{FrameInfo, LayoutMetrics, Renderer};
 use crate::terminal::{Terminal, resolve_osc_color};
 
-const DEFAULT_TITLE: &str = "rterm";
+const DEFAULT_TITLE: &str = "sertty";
 const CURSOR_BLINK_MS: u64 = 530;
 const MULTI_CLICK_MS: u64 = 400;
 const MULTI_CLICK_SLOP_PX: f64 = 6.0;
@@ -696,7 +696,7 @@ impl App {
             focused,
         };
         if let Err(err) = renderer.render(terminal.term(), &info) {
-            eprintln!("rterm: render error: {err:#}");
+            eprintln!("sertty: render error: {err:#}");
         }
     }
 }
@@ -751,7 +751,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.proxy.clone(),
         ) {
             Ok(pty) => self.pty = Some(pty),
-            Err(err) => eprintln!("rterm: failed to start shell: {err:#}"),
+            Err(err) => eprintln!("sertty: failed to start shell: {err:#}"),
         }
         window.request_redraw();
     }

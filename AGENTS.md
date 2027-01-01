@@ -1,10 +1,10 @@
-# AGENTS.md — rterm architecture
+# AGENTS.md — sertty architecture
 
-Guidance for contributors and coding agents working on rterm.
+Guidance for contributors and coding agents working on sertty.
 
 ## Stack
 
-- Rust edition 2024, binary crate `rterm`
+- Rust edition 2024, binary crate `sertty`
 - `winit 0.30` — window + event loop (`ApplicationHandler`)
 - `wgpu 30` — surfaces, render pipelines, quad rendering
 - `glyphon 0.12` + `cosmic-text 0.19` — shaping, glyph atlas, text rendering
@@ -42,7 +42,7 @@ Single UI thread owns `App`, `Renderer`, `Terminal`. The PTY reader thread only 
 | File | Responsibility |
 |---|---|
 | `main.rs` | Load config, collect CLI shell override (`std::env::args().skip(1)`), run winit event loop. |
-| `config.rs` | `Config` (serde, defaults, template at `%APPDATA%\rterm\config.toml`), `Palette`, `THEMES`, `mix`, `theme_index`, `palette`. No UI/GPU types. |
+| `config.rs` | `Config` (serde, defaults, template at `%APPDATA%\sertty\config.toml`), `Palette`, `THEMES`, `mix`, `theme_index`, `palette`. No UI/GPU types. |
 | `pty.rs` | `UserEvent` enum, `Pty` (spawn/resize/write/kill), `shell_command` resolution, `working_dir`, reader thread. Knows nothing about rendering. |
 | `terminal.rs` | `EventProxy` (`EventListener` → `UserEvent::Term`), `Terminal` wrapper (`Term<EventProxy>` + `Processor`), `resolve_color`, `resolve_named`, `resolve_osc_color`. Owns color resolution rules. |
 | `input.rs` | Pure functions: `encode_key(KeyEvent, ModifiersState, KeyModes)`, `mouse_report`, `mouse_modifier_bits`, `paste_bytes`. Unit tested. |
@@ -85,7 +85,7 @@ Layering: `app` → `terminal`, `input`, `pty`, `renderer`. Lower layers never c
 - Reader thread sends `UserEvent::PtyOutput` up to 64 KiB; EOF sends `UserEvent::PtyClosed` which exits the event loop.
 - `Pty::write` ignores errors (dead shell closes window on EOF).
 - Shell resolution order in `pty.rs`:
-  1. CLI override: first arg = program, rest = args (`rterm cmd` → `cmd.exe`).
+  1. CLI override: first arg = program, rest = args (`sertty cmd` → `cmd.exe`).
   2. `config.shell` (+ `shell_args`, else `-NoLogo` only for pwsh/powershell).
   3. `pwsh.exe` if found in `PATH`, else `powershell.exe`.
 - `normalize_shell` maps `cmd`→`cmd.exe`, `pwsh`→`pwsh.exe`, `powershell`→`powershell.exe`.
@@ -110,7 +110,7 @@ Layering: `app` → `terminal`, `input`, `pty`, `renderer`. Lower layers never c
 
 ### Config
 
-- `%APPDATA%\rterm\config.toml`; missing file writes template. Parse errors log to stderr and fall back to defaults.
+- `%APPDATA%\sertty\config.toml`; missing file writes template. Parse errors log to stderr and fall back to defaults.
 - Defaults: github-dark, Cascadia Mono, 14.0, 1.2, padding 10.0, blink on, scrollback 10_000, 1000×640.
 - `App` stores resolved `font_family` via `Renderer::resolve_family` (requested → Cascadia Mono → Cascadia Code → Consolas → Courier New).
 

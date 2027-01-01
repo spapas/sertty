@@ -1,7 +1,9 @@
 [package]
-name = "rterm"
+name = "sertty"
 version = "0.1.0"
 edition = "2024"
+description = "Windows terminal emulator in Rust (wgpu + ConPTY)"
+repository = "https://github.com/spapas/sertty"
 
 [dependencies]
 alacritty_terminal = "0.26"

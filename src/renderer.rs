@@ -456,11 +456,11 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("rterm encoder"),
+                label: Some("sertty encoder"),
             });
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("rterm pass"),
+                label: Some("sertty pass"),
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view,
                     depth_slice: None,
@@ -498,7 +498,7 @@ impl Renderer {
         }
         let capacity = vertices.next_power_of_two();
         self.vertex_buffer = self.device.create_buffer(&BufferDescriptor {
-            label: Some("rterm quad vertices"),
+            label: Some("sertty quad vertices"),
             size: (capacity * std::mem::size_of::<QuadVertex>()) as u64,
             usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -593,13 +593,13 @@ fn build_quad_pipeline(
         SHADER_TEMPLATE.replace("__CONVERT__", convert_name)
     );
     let shader = device.create_shader_module(ShaderModuleDescriptor {
-        label: Some("rterm quad shader"),
+        label: Some("sertty quad shader"),
         source: ShaderSource::Wgsl(Cow::Owned(source)),
     });
 
     let bind_group_layout: BindGroupLayout =
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("rterm quad globals layout"),
+            label: Some("sertty quad globals layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX,
@@ -613,14 +613,14 @@ fn build_quad_pipeline(
         });
 
     let globals_buffer = device.create_buffer(&BufferDescriptor {
-        label: Some("rterm quad globals"),
+        label: Some("sertty quad globals"),
         size: std::mem::size_of::<Globals>() as u64,
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
 
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("rterm quad globals bind group"),
+        label: Some("sertty quad globals bind group"),
         layout: &bind_group_layout,
         entries: &[wgpu::BindGroupEntry {
             binding: 0,
@@ -629,13 +629,13 @@ fn build_quad_pipeline(
     });
 
     let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-        label: Some("rterm quad pipeline layout"),
+        label: Some("sertty quad pipeline layout"),
         bind_group_layouts: &[Some(&bind_group_layout)],
         immediate_size: 0,
     });
 
     let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-        label: Some("rterm quad pipeline"),
+        label: Some("sertty quad pipeline"),
         layout: Some(&pipeline_layout),
         vertex: VertexState {
             module: &shader,
@@ -665,7 +665,7 @@ fn build_quad_pipeline(
     });
 
     let vertex_buffer = device.create_buffer(&BufferDescriptor {
-        label: Some("rterm quad vertices"),
+        label: Some("sertty quad vertices"),
         size: (MIN_VERTEX_CAPACITY * std::mem::size_of::<QuadVertex>()) as u64,
         usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
         mapped_at_creation: false,

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use alacritty_terminal::vte::ansi::Rgb;
 use serde::Deserialize;
 
-const CONFIG_DIR: &str = "rterm";
+const CONFIG_DIR: &str = "sertty";
 const CONFIG_FILE: &str = "config.toml";
 
 const DEFAULT_THEME: &str = "github-dark";
@@ -15,7 +15,7 @@ const DEFAULT_SCROLLBACK: usize = 10_000;
 const DEFAULT_WINDOW_W: u32 = 1000;
 const DEFAULT_WINDOW_H: u32 = 640;
 
-const CONFIG_TEMPLATE: &str = r#"# rterm configuration
+const CONFIG_TEMPLATE: &str = r#"# sertty configuration
 # Built-in themes: github-dark, github-light, catppuccin-mocha, tokyo-night,
 # dracula, gruvbox-dark, nord, solarized-dark, one-dark
 theme = "github-dark"
@@ -69,7 +69,7 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Load `%APPDATA%\rterm\config.toml`, writing a template when missing.
+    /// Load `%APPDATA%\sertty\config.toml`, writing a template when missing.
     pub fn load() -> Self {
         let Some(path) = config_path() else {
             return Self::default();
@@ -87,7 +87,7 @@ impl Config {
         {
             Ok(config) => config,
             Err(err) => {
-                eprintln!("rterm: bad config at {}: {err}", path.display());
+                eprintln!("sertty: bad config at {}: {err}", path.display());
                 Self::default()
             }
         }

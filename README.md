@@ -1,8 +1,8 @@
-# rterm
+# sertty
 
 A Windows terminal emulator in Rust. GPU rendered (wgpu + glyphon), VT emulation by `alacritty_terminal`, shell over ConPTY (`portable-pty`).
 
-![rterm screenshot](docs/screenshot.png)
+![sertty screenshot](docs/screenshot.png)
 
 Current version: **0.1.0** — see [CHANGELOG.md](CHANGELOG.md).
 
@@ -21,26 +21,26 @@ Current version: **0.1.0** — see [CHANGELOG.md](CHANGELOG.md).
 Requirements: Windows 10 1809+ (ConPTY), Rust 1.85+ (edition 2024), a Vulkan/DX12 GPU driver.
 
 ```powershell
-git clone https://github.com/spapas/rterm.git
-cd rterm
+git clone https://github.com/spapas/sertty.git
+cd sertty
 cargo build --release
-# binary: target\release\rterm.exe
+# binary: target\release\sertty.exe
 ```
 
 ## Usage
 
 ```powershell
-rterm                      # default shell (pwsh.exe, else powershell.exe)
-rterm cmd                  # cmd.exe
-rterm cmd.exe /K "echo hi"
-rterm pwsh -NoLogo
+sertty                      # default shell (pwsh.exe, else powershell.exe)
+sertty cmd                  # cmd.exe
+sertty cmd.exe /K "echo hi"
+sertty pwsh -NoLogo
 ```
 
 The first argument is the shell program; the rest are passed as arguments. Without arguments, `shell` from config is used.
 
 ## Configuration
 
-`%APPDATA%\rterm\config.toml` is created on first run.
+`%APPDATA%\sertty\config.toml` is created on first run.
 
 ```toml
 theme = "github-dark"        # github-dark, github-light, catppuccin-mocha, tokyo-night,
@@ -58,7 +58,7 @@ window_height = 640
 # working_dir = "C:\\Users\\you"
 ```
 
-If `font_family` is not installed, rterm falls back to Cascadia Mono → Cascadia Code → Consolas → Courier New.
+If `font_family` is not installed, sertty falls back to Cascadia Mono → Cascadia Code → Consolas → Courier New.
 
 ## Shortcuts
 
